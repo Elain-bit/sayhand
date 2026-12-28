@@ -31,6 +31,8 @@ const MARKS_NOW: &str = "has_marks";
 const MARKS_PAST: &str = "had_marks";
 const STREAMED: &str = "streaming";
 const WHOLE: &str = "push_to_talk";
+const FILM: &str = "film";
+const SECOND_LOOK: &str = "second_look";
 
 /// What a provider of this make is delivered with.
 fn texts_for(api: Api) -> &'static [Text] {
@@ -57,6 +59,10 @@ pub struct Case {
     pub elevated: bool,
     /// Words come only when the user is through with a sentence, for nothing listens all the time.
     pub whole: bool,
+    /// The model may ask what came and went on the screen during the last 20 s (`watch`).
+    pub film: bool,
+    /// Small targets are automatically magnified for a second look before clicking.
+    pub twice: bool,
 }
 
 /// Texts by name, from one TOML file.
@@ -170,7 +176,7 @@ impl Prompts {
         let named = |folder: &str, all: &[Text], name: &str| Named::read(&format!("{folder}/{name}"), &get(folder, all, name)?, original(all, name));
         let own = texts_for(api);
         Ok(Self {
-            main: prompt(provider, own, "system.md", &[SMALL, ASK_FIRST, NOT_ADMIN, STREAMED, WHOLE])?,
+            main: prompt(provider, own, "system.md", &[SMALL, ASK_FIRST, NOT_ADMIN, STREAMED, WHOLE, FILM, SECOND_LOOK])?,
             quick: prompt(provider, own, "quick.md", &[MARKS_NOW, MARKS_PAST, STREAMED, WHOLE])?,
             watch: prompt(LIVE, &FOR_LIVE, "watch.md", &[])?,
             listen: prompt(LIVE, &FOR_LIVE, "listen.md", &[])?,
@@ -181,7 +187,7 @@ impl Prompts {
     }
 
     pub fn main(&self, c: Case) -> String {
-        pick(&self.main, &[(SMALL, c.small), (ASK_FIRST, c.ask_first), (NOT_ADMIN, !c.elevated), (STREAMED, !c.whole), (WHOLE, c.whole)])
+        pick(&self.main, &[(SMALL, c.small), (ASK_FIRST, c.ask_first), (NOT_ADMIN, !c.elevated), (STREAMED, !c.whole), (WHOLE, c.whole), (FILM, c.film), (SECOND_LOOK, c.twice)])
     }
 
     /// `marks`: something of ours is on the screen. `past`: something was.
@@ -294,7 +300,7 @@ pub fn read_text(path: &Path) -> Result<String> {
 mod tests {
     use super::*;
 
-    const ALL: Case = Case { screens: true, small: true, parts: false, ask_first: true, elevated: false, whole: false };
+    const ALL: Case = Case { screens: true, small: true, parts: false, ask_first: true, elevated: false, whole: false, film: false, twice: false };
 
     fn folder(name: &str) -> Home {
         let dir = std::env::temp_dir().join(format!("sayhand-{name}-{}", std::process::id()));
@@ -339,7 +345,7 @@ mod tests {
     fn every_example_can_be_carried_out() {
         use crate::action::{Action, WaitFor, fields, steps};
         let p = Prompts::of(Api::DeepSeek);
-        let t = p.main(Case { parts: true, whole: true, ..ALL });
+        let t = p.main(Case { parts: true, whole: true, film: true, twice: true, ..ALL });
         let (mut kinds, mut all) = (std::collections::BTreeSet::new(), 0);
         for (i, _) in t.match_indices("{\"do\":") {
             // the first complete object from here on
@@ -352,8 +358,9 @@ mod tests {
             all += 1;
         }
         kinds.extend(["double_click", "right_click", "move"].into_iter().filter(|n| t.contains(n)).map(String::from));
-        assert_eq!((kinds.len(), all > 20), (15, true), "{kinds:?}");
-        assert!(kinds.iter().all(|k| p.tool("act").contains(k.as_str())));
+        assert_eq!((kinds.len(), all > 20), (18, true), "{kinds:?}");
+        let act_desc = format!("{}{}", p.tool("act"), p.tool("act_film"));
+        assert!(kinds.iter().all(|k| act_desc.contains(k.as_str())));
         assert!(t.contains("look_closer") && Action::from_fields("wait", &fields(r#"{"do":"wait"}"#).closed) == Some(Action::Wait { on: WaitFor::Screen }));
         let other = Prompts::default().main(ALL);
         assert!(!other.contains("红圈") && !other.contains("\"do\""), "the other provider keeps its own words");

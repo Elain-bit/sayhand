@@ -496,7 +496,7 @@ async fn a_step_nobody_knows_is_given_back_with_the_right_way_to_write_it() {
     let told = |q: &Value| outputs(q).last().unwrap().to_string();
     let (a, b, c) = (told(&all[1]), told(&all[3]), told(&all[4]));
     assert!(a.starts_with("click -> done; tap -> not carried out: the program cannot read it: {") && a.contains("\"x\":200"), "{a}");
-    assert!(a.contains("there is no such step") && a.contains(r#"{"do":"click","x":700,"y":80}"#) && a.ends_with("the last 1: not carried out: it came after what could not be read"), "{a}");
+    assert!(a.contains("there is no such step") && a.contains(r#"{"do":"click","target":"#) && a.ends_with("the last 1: not carried out: it came after what could not be read"), "{a}");
     assert!(b.contains("ctrl+click") && b.contains("hold, click, release"), "{b}");
     assert!(c.contains("missing or of the wrong kind") && c.contains(r#""direction":"#) && !c.contains("double_click"), "only the way to write this one: {c}");
     r.until("its last bytes", |r| r.a.flights.is_empty()).await;
@@ -569,7 +569,7 @@ async fn an_api_that_remembers_nothing_is_told_everything() {
         all.push(q);
     }
     let [first, second, broken, again, last] = all.as_slice() else { panic!("{} questions", all.len()) };
-    assert_eq!((&first["model"], &first["reasoning"], &first["tool_choice"]), (&json!("deepseek-flash"), &json!({"effort": "low"}), &json!("required")));
+    assert_eq!((&first["model"], &first["reasoning"], &first["tool_choice"]), (&json!("deepseek-flash"), &json!({"effort": "none"}), &json!("required")));
     assert!(["store", "service_tier", "previous_response_id", "parallel_tool_calls"].iter().all(|k| first.get(k).is_none()), "only what it knows");
     assert!(!first.to_string().contains("configuration_update"));
     assert!(texts(first).contains("点一下左边\nThat was said completely"));

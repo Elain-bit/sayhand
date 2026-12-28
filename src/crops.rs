@@ -1,7 +1,9 @@
 //! What DeepSeek gets to see. Its servers make every picture smaller until it fits in, so a bigger one shows no more: to show small things
 //! clearly, a part of the screen has to be sent as a picture of its own. Where to press is always said in pixels of the whole screen.
-use crate::frame::{Frame, encode};
+use crate::frame::{Frame, FrameStore, encode, resized};
+use crate::replay;
 use anyhow::Result;
+use std::time::{Duration, Instant};
 
 /// From the calculator in DeepSeek's documentation (docs "Token Usage"): a picture is laid out in cells of 42x42 pixels and is made
 /// smaller until `rows * (columns + 1) + 2` is at most 1024. Sides that are no multiple of 14 are stretched to one.
@@ -13,6 +15,10 @@ const ZOOM: f64 = 3.0;
 /// The least there is to see of the screen around something that is enlarged, in pixels at 100 % scaling: without it one cannot tell what it is.
 const AROUND: (f64, f64) = (400.0, 300.0);
 const LEAST: (f64, f64) = (240.0, 180.0);
+/// So much of the screen around a place is looked at once more before something small is pressed there, in pixels at 100 % scaling, and
+/// so many times larger.
+const NEAR: (f64, f64) = (480.0, 270.0);
+const NEARER: f64 = 2.0;
 /// So much of the screen is on both halves, so that nothing in the middle is cut in two.
 const OVERLAP: f64 = 0.06;
 /// The halves have to show things so much larger than the whole picture does, or they are not worth sending.
@@ -27,6 +33,19 @@ pub fn kept(w: u32, h: u32, zoom: f64) -> (u32, u32) {
     (side(w), side(h))
 }
 
+/// Faster lower-token size capped at `max_height`, aligned to DeepSeek's 14px patch grain so the server does zero stretching.
+pub fn kept_height(w: u32, h: u32, max_height: u32) -> (u32, u32) {
+    let full = kept(w, h, 1.0);
+    if max_height == 0 || full.1 <= max_height {
+        return full;
+    }
+    let scale = max_height as f64 / h.max(1) as f64;
+    let snap = |n: f64| ((n / GRAIN).floor().max(1.0) * GRAIN) as u32;
+    let sw = snap(w as f64 * scale).min(full.0);
+    let sh = snap(max_height as f64).min(full.1);
+    (sw.max(GRAIN as u32), sh.max(GRAIN as u32))
+}
+
 /// One more picture that goes along with the whole screen, for this one question.
 #[derive(Clone, Debug, PartialEq)]
 pub struct View {
@@ -39,6 +58,24 @@ pub struct View {
     pub text: String,
     /// Nobody asked for it: it goes along with this question only, and is left out when the conversation is told again.
     pub once: bool,
+}
+
+/// Several looks of one place in one picture, for this one question.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Strip {
+    /// Empty: there are only words.
+    pub px: Vec<u8>,
+    pub from: (u32, u32),
+    /// The size it is sent in.
+    pub size: (u32, u32),
+    pub text: String,
+    pub looks: usize,
+}
+
+impl Strip {
+    pub fn jpeg(&self, quality: u8) -> Result<Vec<u8>> {
+        encode(&resized(&self.px, self.from, self.size)?, self.size, quality)
+    }
 }
 
 /// The screen and the picture that shows all of it.
@@ -90,6 +127,57 @@ impl Whole {
         let size = ((x1 - x0).max(LEAST.0 * self.scale), (y1 - y0).max(LEAST.1 * self.scale));
         let view = self.view(self.around(((x0 + x1) / 2.0, (y0 + y1) / 2.0), size), None, "The part of the screen you wanted to see, enlarged.");
         View { once: false, ..view }
+    }
+
+    /// What is around a point of the whole picture, for a second look at it.
+    pub fn near(&self, at: (i32, i32)) -> View {
+        let (k, size) = (self.k(), (NEAR.0 * self.scale, NEAR.1 * self.scale));
+        let area = self.around((at.0 as f64 / k.0, at.1 as f64 / k.1), size);
+        // far below what DeepSeek makes smaller, so it need not fit its cells
+        let k = (NEARER / self.scale).max(1.0);
+        let side = |i: usize| ((area[i + 2] - area[i]) as f64 * k).round() as u32;
+        View { area, size: (side(0), side(1)), ring: None, text: String::new(), once: true }
+    }
+
+    /// The point of the whole picture that a point on this part of it is.
+    pub fn on_whole(&self, v: &View, at: (f64, f64)) -> (i32, i32) {
+        let k = self.k();
+        let side = |i: usize, at: f64, size: u32, k: f64| ((v.area[i] as f64 + at * (v.area[i + 2] - v.area[i]) as f64 / size as f64) * k).round() as i32;
+        (side(0, at.0, v.size.0, k.0), side(1, at.1, v.size.1, k.1))
+    }
+
+    /// How a place has looked since then, in one picture that shows it as large as the screen does. Of a large part of the screen only that
+    /// place is shown where something came and went. `all`: the model does not know how it looked at the beginning. None: nobody films.
+    pub fn film(&self, store: &FrameStore, c: [i32; 4], since: Instant, all: bool) -> Option<Strip> {
+        let asked = self.closer(c).area;
+        let size = |a: [u32; 4]| ((a[2] - a[0]) as u64, (a[3] - a[1]) as u64);
+        let nothing = |since: Duration| Strip { px: vec![], from: (0, 0), size: (0, 0), text: format!("In the part you wanted to watch nothing came and went during the last {:.1} s; how it looks now is on the screenshot.", since.as_secs_f64()), looks: 1 };
+        let k = self.k();
+        let on = |v: u32, k: f64| (v as f64 * k).round() as i32;
+        let place = |a: [u32; 4]| format!("({}, {}) to ({}, {})", on(a[0], k.0), on(a[1], k.1), on(a[2], k.0), on(a[3], k.1));
+        let mut others = String::new();
+        let area = if size(asked).0 * size(asked).1 * 6 > self.screen.0 as u64 * self.screen.1 as u64 {
+            let (found, since) = store.passing(asked, since, all)?;
+            let Some((&a, more)) = found.split_first() else { return Some(nothing(since.elapsed())) };
+            if !more.is_empty() {
+                others = format!(" Something came and went here too, not shown: {}.", more.iter().map(|a| place(*a)).collect::<Vec<_>>().join("; "));
+            }
+            let (w, h) = size(a);
+            self.around(((a[0] + a[2]) as f64 / 2.0, (a[1] + a[3]) as f64 / 2.0), ((w as f64).max(LEAST.0 * self.scale), (h as f64).max(LEAST.1 * self.scale)))
+        } else {
+            asked
+        };
+        let looks = store.looks(|_| area, since)?;
+        if let [one] = &looks[..] {
+            return Some(nothing(one.seen[0].0));
+        }
+        let (w, h) = (area[2] - area[0], area[3] - area[1]);
+        let (px, (tw, th), size, across) = replay::strip(&looks, (w, h), |w, h| kept(w, h, 1.0));
+        let (n, place) = (looks.len(), place(area));
+        let text = format!("{}, {place}: the {n} looks it has had, {}: {}.{others} Only to look at; x and y always count on the whole screen:",
+            if area == asked { "The place you wanted to watch" } else { "Where something came and went in the part you wanted to watch" },
+            if across { "from left to right" } else { "from top to bottom" }, replay::times(&looks));
+        Some(Strip { px, from: (tw, th), size, text, looks: n })
     }
 
     /// Where the last press was. Whether it did anything is not for us to say.
@@ -177,6 +265,9 @@ mod tests {
         // what the calculator on their page says about a picture of 1920x1080, and about a screen of 2560x1440 as it is
         assert_eq!((arrives(1920, 1080), arrives(2560, 1440).2), ((1708, 966, 968), 968));
         assert_eq!(kept(2560, 1440, 1.0), (1722, 966));
+        let fast = kept_height(2560, 1600, 720);
+        assert!(fast.0 % 14 == 0 && fast.1 % 14 == 0 && fast.1 <= 720);
+        assert!(arrives(fast.0, fast.1).2 < 600, "substantially fewer visual tokens: {:?}", arrives(fast.0, fast.1));
         for (w, h) in [(2560, 1440), (1920, 1080), (3840, 2160), (1440, 2560), (1920, 1200), (3440, 1440), (1366, 768), (1357, 1440), (400, 300), (2560, 180), (300, 1400)] {
             for zoom in [1.0, ZOOM] {
                 let (a, b) = kept(w, h, zoom);

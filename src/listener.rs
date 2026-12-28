@@ -29,6 +29,15 @@ const HOW_LATE: Duration = Duration::from_millis(500);
 pub enum ListenEv {
     /// `sees`: Live also gets the screen and calls when something has to be done.
     Up { ms: u64, sees: bool },
+    /// Post-denoising speech level for the local HUD. No transcript or command.
+    VoiceLevel(f32),
+    SpeakerFilter(bool),
+    /// A completed local stop or refusal. No model request is needed.
+    LocalControl { phrase: String, end_ms: u64 },
+    /// A local check rejected this utterance. Never includes its words.
+    VoiceRejected { error: bool },
+    /// A generic hint only. Suppressed conversation is never copied here.
+    VoiceIgnored(&'static str),
     Heard { text: String, end_ms: u64 },
     /// `think`: what is asked takes finding out or planning before the first step.
     Decision { addressed: f64, actionable: f64, think: bool },
@@ -36,6 +45,8 @@ pub enum ListenEv {
     Handed { think: bool },
     /// What Live says to itself. Often a short order; names and numbers in it may be wrong.
     Said(String),
+    /// Informational status notice from the listener (e.g. wake-word activated).
+    Note(String),
     /// The server complained, but the session goes on.
     Warn(String),
     Down { error: Option<String> },

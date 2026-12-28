@@ -213,6 +213,11 @@ pub struct Hold {
 }
 
 impl Hold {
+    /// For a request that comes out of this one (e.g. second_look zoomed click confirmation).
+    pub fn another(&self, model: &str, tier: &str, images: usize) -> Option<Hold> {
+        self.ledger.hold(model, tier, images)
+    }
+
     pub fn settle(mut self, usd: f64, info: Value) {
         self.settled = true;
         self.ledger.inner.lock().unwrap().held -= self.est;

@@ -1,8 +1,10 @@
 //! The assistant's own mouse pointer: a small window that clicks pass through, that never takes the focus,
 //! and that is left out of screen captures so neither the model nor our own comparisons see it. It is there only while there is something
 //! to click, and leaves the screen over its edge. At the top of the screen a bar says what is going on, with a button that stops it.
-use crate::annotate_window::Pill;
+use crate::skydive_hud::SkydivePill;
 use anyhow::{Context, Result};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,6 +15,24 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
+static ALLOW_RECORDING: AtomicBool = AtomicBool::new(false);
+
+pub fn set_allow_recording(allow: bool) {
+    ALLOW_RECORDING.store(allow, Ordering::Relaxed);
+}
+
+pub fn allow_recording() -> bool {
+    ALLOW_RECORDING.load(Ordering::Relaxed)
+}
+
+/// Apply `WDA_EXCLUDEFROMCAPTURE` unless `allow_recording` is enabled (which avoids
+/// triggering NVIDIA App / ShadowPlay's "protected application is blocking recording" guard).
+pub fn apply_capture_affinity(hwnd: HWND) -> Result<()> {
+    let flag = if allow_recording() { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE };
+    unsafe { SetWindowDisplayAffinity(hwnd, flag)? };
+    Ok(())
+}
+
 pub trait Pointer: Send + Sync {
     fn at(&self, x: i32, y: i32);
     /// Show that something is being clicked here.
@@ -21,6 +41,53 @@ pub trait Pointer: Send + Sync {
     fn leave(&self) {}
     /// What stands at the top of the screen; None: nothing.
     fn bar(&self, _: Option<Bar>) {}
+    /// Live microphone amplitude (0.0 to 1.0) for the waveform.
+    fn level(&self, _: f32) {}
+}
+
+/// Visual state of the floating waveform.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum HudMood {
+    Connecting,
+    #[default]
+    Listening,
+    Working,
+    Confirm,
+    Paused,
+    Muted,
+}
+
+/// Visual skin of the floating HUD icon.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[repr(u8)]
+pub enum HudSkin {
+    #[default]
+    Wave = 0,
+    #[serde(alias = "cloud")]
+    Aurora = 1,
+}
+
+impl HudSkin {
+    pub fn from_u8(v: u8) -> Self {
+        if v == 1 { Self::Aurora } else { Self::Wave }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "aurora" | "cloud" => Self::Aurora,
+            _ => Self::Wave,
+        }
+    }
+}
+
+/// Expandable hover status card data shown beneath the floating HUD pill.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HudCard {
+    pub heard: String,
+    pub steps: Vec<String>,
+    pub stats: String,
 }
 
 /// What stands in the middle of the upper edge of a screen.
@@ -32,20 +99,172 @@ pub struct Bar {
     /// The screen: x, y, width, height; and its scaling.
     pub screen: [i32; 4],
     pub scale: f32,
+    pub mood: HudMood,
+    pub idle: bool,
+    pub hud: crate::voice_prefs::Hud,
+    pub skin: HudSkin,
+    pub card: HudCard,
 }
 
 /// Where the stop button is (x0, y0, x1, y1 on the desktop) while there is one. The bar lets clicks through,
 /// so it is the mouse hook that finds out whether the user means it.
 #[derive(Clone, Default)]
-pub struct StopButton(Arc<Mutex<Option<[i32; 4]>>>);
+pub struct StopButton(Arc<Mutex<HudInput>>);
+
+#[derive(Default)]
+struct HudInput {
+    stop: Option<[i32; 4]>,
+    confirm: Option<[i32; 4]>,
+    icon: Option<(i32, i32, i32)>,
+    bounds: Option<[i32; 4]>,
+    offset: Option<(i32, i32)>,
+    grab_origin: Option<(i32, i32)>,
+    dragged: bool,
+    center: Option<(i32, i32)>,
+    relative: Option<[f64; 2]>,
+    position_file: Option<PathBuf>,
+}
 
 impl StopButton {
+    pub fn with_position(path: PathBuf) -> Self {
+        let relative = match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<Option<[f64; 2]>>(&bytes) {
+                Ok(value) => value.filter(|p| p.iter().all(|v| (0.0..=1.0).contains(v))),
+                // Leave unrecognized files alone. Dragging still works in memory.
+                Err(_) => return Self::default(),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return Self::default(),
+        };
+        Self(Arc::new(Mutex::new(HudInput { relative, position_file: Some(path), ..Default::default() })))
+    }
+
+    /// Restore top center even if the overlay is currently hidden.
+    pub fn reset_position(&self) {
+        let mut s = self.0.lock().unwrap();
+        s.center = None;
+        s.offset = None;
+        s.relative = None;
+        let path = s.position_file.clone();
+        drop(s);
+        if let Some(path) = path && path.is_file() {
+            let _ = std::fs::write(path, "null");
+        }
+    }
+
+    pub fn dragging(&self) -> bool {
+        self.0.lock().unwrap().offset.is_some()
+    }
+
+    pub fn icon(&self, icon: Option<(i32, i32, i32)>) {
+        self.icon_on(icon, None);
+    }
+
+    pub fn icon_on(&self, icon: Option<(i32, i32, i32)>, bounds: Option<[i32; 4]>) {
+        let mut state = self.0.lock().unwrap();
+        state.icon = icon;
+        state.bounds = bounds;
+        if icon.is_none() {
+            state.offset = None;
+            state.grab_origin = None;
+            state.dragged = false;
+        }
+    }
+
+    /// Called by the renderer, never the mouse hook. Save just once when
+    /// released, relative to the active display so a monitor change is safe.
+    pub fn center_on(&self, [x, y, w, h]: [i32; 4]) -> Option<(i32, i32)> {
+        if w <= 0 || h <= 0 { return None; }
+        let mut s = self.0.lock().unwrap();
+        if s.offset.is_some() && s.center.is_some() {
+            return s.center;
+        }
+        if let Some((cx, cy)) = s.center.take() {
+            let px = ((f64::from(cx) - f64::from(x)) / f64::from(w)).clamp(0., 1.);
+            let py = ((f64::from(cy) - f64::from(y)) / f64::from(h)).clamp(0., 1.);
+            s.relative = Some([px, py]);
+            let path = s.position_file.clone();
+            drop(s);
+            if let Some(path) = path {
+                let _ = std::fs::write(path, format!("[{px},{py}]"));
+            }
+            return Some((cx, cy));
+        }
+        s.relative.map(|[px, py]| (x + (px * f64::from(w)).round() as i32, y + (py * f64::from(h)).round() as i32))
+    }
+
+    fn hit_icon(state: &HudInput, (x, y): (i32, i32)) -> Option<(i32, i32)> {
+        let (cx, cy, r) = state.icon?;
+        if state.bounds.is_some_and(|[l, t, w, h]| !(l..l + w).contains(&x) || !(t..t + h).contains(&y)) {
+            return None;
+        }
+        let (dx, dy) = (x - cx, y - cy);
+        if dx.abs() > r || dy.abs() > r {
+            return None;
+        }
+        let corner = r / 2;
+        if ((dx.abs() - corner).max(0) as f32).hypot((dy.abs() - corner).max(0) as f32) > (r - corner) as f32 {
+            return None;
+        }
+        Some((dx, dy))
+    }
+
+    /// True if `(x, y)` lies on the visible floating HUD icon (used for right-click silent input).
+    pub fn over_icon(&self, pt: (i32, i32)) -> bool {
+        let state = self.0.lock().unwrap();
+        Self::hit_icon(&state, pt).is_some()
+    }
+
+    /// Current desktop center of the floating HUD icon, if visible.
+    pub fn icon_center(&self) -> Option<(i32, i32)> {
+        self.0.lock().unwrap().icon.map(|(cx, cy, _)| (cx, cy))
+    }
+
+    pub fn grab(&self, pt: (i32, i32)) -> bool {
+        let mut state = self.0.lock().unwrap();
+        let Some(offset) = Self::hit_icon(&state, pt) else { return false };
+        state.offset = Some(offset);
+        state.grab_origin = Some(pt);
+        state.dragged = false;
+        true
+    }
+
+    /// Update an in-progress drag. When `release` is true, returns `true` if the gesture was a clean tap (moved <= 4px).
+    pub fn drag(&self, (x, y): (i32, i32), release: bool) -> bool {
+        let mut state = self.0.lock().unwrap();
+        let Some((dx, dy)) = state.offset else { return false };
+        if let Some((ox, oy)) = state.grab_origin
+            && ((x - ox).abs() > 4 || (y - oy).abs() > 4)
+        {
+            state.dragged = true;
+        }
+        if state.dragged {
+            state.center = Some((x - dx, y - dy));
+        }
+        if release {
+            let was_tap = !state.dragged;
+            state.offset = None;
+            state.grab_origin = None;
+            state.dragged = false;
+            return was_tap;
+        }
+        false
+    }
+
     pub fn set(&self, area: Option<[i32; 4]>) {
-        *self.0.lock().unwrap() = area;
+        self.0.lock().unwrap().stop = area;
     }
 
     pub fn at(&self, x: i32, y: i32) -> bool {
-        self.0.lock().unwrap().is_some_and(|[x0, y0, x1, y1]| (x0..x1).contains(&x) && (y0..y1).contains(&y))
+        self.0.lock().unwrap().stop.is_some_and(|[x0, y0, x1, y1]| (x0..x1).contains(&x) && (y0..y1).contains(&y))
+    }
+
+    pub fn set_confirm(&self, area: Option<[i32; 4]>) {
+        self.0.lock().unwrap().confirm = area;
+    }
+
+    pub fn confirm_at(&self, x: i32, y: i32) -> bool {
+        self.0.lock().unwrap().confirm.is_some_and(|[x0, y0, x1, y1]| (x0..x1).contains(&x) && (y0..y1).contains(&y))
     }
 }
 
@@ -111,6 +330,10 @@ impl Tip {
     pub fn bar(&self, b: Option<Bar>) {
         self.pointer.bar(b);
     }
+
+    pub fn level(&self, v: f32) {
+        self.pointer.level(v);
+    }
 }
 
 /// Where the pointer comes in from on its way to a point of a screen (x0, y0, x1, y1): over the nearest edge, but from no further than this,
@@ -136,20 +359,26 @@ enum Cmd {
     Bar(Option<Bar>),
 }
 
-pub struct Overlay(Sender<Cmd>);
+pub struct Overlay {
+    tx: Sender<Cmd>,
+    level: Arc<AtomicU32>,
+}
 
 impl Pointer for Overlay {
     fn at(&self, x: i32, y: i32) {
-        let _ = self.0.send(Cmd::At(x, y));
+        let _ = self.tx.send(Cmd::At(x, y));
     }
     fn press(&self) {
-        let _ = self.0.send(Cmd::Press);
+        let _ = self.tx.send(Cmd::Press);
     }
     fn leave(&self) {
-        let _ = self.0.send(Cmd::Leave);
+        let _ = self.tx.send(Cmd::Leave);
     }
     fn bar(&self, b: Option<Bar>) {
-        let _ = self.0.send(Cmd::Bar(b));
+        let _ = self.tx.send(Cmd::Bar(b));
+    }
+    fn level(&self, v: f32) {
+        self.level.store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
 }
 
@@ -238,7 +467,7 @@ impl Window {
             let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
             let hwnd = CreateWindowExW(ex, class, w!("sayhand pointer"), WS_POPUP, 0, 0, 0, 0, None, None, Some(module.into()), None)?;
             // without this the pointer would only be a small visible object in our screenshots, so a refusal is no problem
-            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            let _ = apply_capture_affinity(hwnd);
             let size = base as f32 * scale;
             let (side, tip) = sides(size);
             let head = BITMAPINFOHEADER {
@@ -326,16 +555,25 @@ impl Leaving {
     }
 }
 
-fn serve(mut w: Window, mut pill: Option<Pill>, stop: StopButton, rest: Duration, rx: Receiver<Cmd>) {
+fn serve(mut w: Window, mut pill: Option<SkydivePill>, stop: StopButton, rest: Duration, rx: Receiver<Cmd>, level_bits: Arc<AtomicU32>) {
     let (mut shown, mut busy, mut ripple, mut leaving) = (false, Instant::now(), None::<Instant>, None::<Leaving>);
+    let (mut cur_bar, mut phase, mut smooth_lvl, mut last_anim) = (None::<Bar>, 0.35f32, 0.0f32, Instant::now());
     loop {
-        let wait = if ripple.is_some() || leaving.is_some() { 10 } else if shown { 100 } else { 400 };
+        let wait = if ripple.is_some() || leaving.is_some() {
+            10
+        } else if cur_bar.is_some() {
+            33
+        } else if shown {
+            100
+        } else {
+            400
+        };
         let mut next = match rx.recv_timeout(Duration::from_millis(wait)) {
             Ok(c) => Some(c),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        let (mut moved, mut leave) = (false, false);
+        let (mut moved, mut leave, mut bar_changed) = (false, false, false);
         while let Some(c) = next {
             match c {
                 Cmd::At(x, y) => {
@@ -351,9 +589,8 @@ fn serve(mut w: Window, mut pill: Option<Pill>, stop: StopButton, rest: Duration
                 }
                 Cmd::Leave => leave = true,
                 Cmd::Bar(b) => {
-                    if let Some(p) = &mut pill {
-                        stop.set(p.put(b.as_ref()));
-                    }
+                    cur_bar = b;
+                    bar_changed = true;
                 }
             }
             next = rx.try_recv().ok();
@@ -361,6 +598,27 @@ fn serve(mut w: Window, mut pill: Option<Pill>, stop: StopButton, rest: Duration
         let mut m = MSG::default();
         while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
             unsafe { DispatchMessageW(&m) };
+        }
+        if let Some(p) = &mut pill {
+            if cur_bar.is_some() {
+                let dt = last_anim.elapsed().as_secs_f32().min(0.1);
+                if bar_changed || dt >= 0.03 {
+                    last_anim = Instant::now();
+                    let raw = f32::from_bits(level_bits.load(Ordering::Relaxed));
+                    // Keep the waveform visible for quiet voices.
+                    let target = (raw * 4.5).clamp(0.0, 1.0);
+                    smooth_lvl = smooth_lvl * 0.72 + target * 0.28;
+                    let speed = match cur_bar.as_ref().map(|b| b.mood) {
+                        Some(HudMood::Working | HudMood::Connecting) => 1.5,
+                        Some(HudMood::Paused | HudMood::Muted) => 0.25,
+                        _ => 0.65 + smooth_lvl * 1.1,
+                    };
+                    phase = (phase + dt * speed) % std::f32::consts::TAU;
+                    stop.set(p.put(cur_bar.as_ref(), phase, smooth_lvl));
+                }
+            } else if bar_changed {
+                stop.set(p.put(None, phase, 0.0));
+            }
         }
         if moved {
             // displays may have different scalings
@@ -401,15 +659,17 @@ impl Overlay {
     /// `size`: of the pointer in pixels at 100 % scaling. `rest`: so long after the last thing it did it goes by itself.
     pub fn start(stop: StopButton, size: u32, rest: Duration) -> Result<Self> {
         let ((tx, rx), (up_tx, up)) = (channel(), channel());
+        let level = Arc::new(AtomicU32::new(0));
+        let l2 = level.clone();
         std::thread::spawn(move || match Window::new(size, scaling((0, 0))) {
             Ok(w) => {
                 let _ = up_tx.send(Ok(()));
-                serve(w, Pill::new().ok(), stop, rest, rx)
+                serve(w, SkydivePill::new(stop.clone()).ok(), stop, rest, rx, l2)
             }
             Err(e) => drop(up_tx.send(Err(e))),
         });
         up.recv().context("光标窗口线程退出")??;
-        Ok(Self(tx))
+        Ok(Self { tx, level })
     }
 }
 
@@ -417,6 +677,33 @@ impl Overlay {
 mod tests {
     use super::*;
     use windows::Win32::System::StationsAndDesktops::*;
+
+    #[test]
+    fn waveform_position_follows_the_display_and_survives_restart() {
+        let file = std::env::temp_dir().join(format!("sayhand-{}-position.json", u64::from_le_bytes(crate::wincrypt::random())));
+        let s = StopButton::with_position(file.clone());
+        let left = [-1920, 200, 1920, 1080];
+        assert_eq!(s.center_on(left), None);
+        s.icon(Some((-960, 240, 20)));
+        assert!(s.grab((-955, 238)));
+        s.drag((-475, 468), false);
+        assert_eq!(s.center_on(left), Some((-480, 470)));
+        assert!(!file.exists(), "no disk writes during a drag");
+        s.drag((-475, 468), true);
+        assert_eq!(s.center_on(left), Some((-480, 470)));
+        let restored = StopButton::with_position(file.clone());
+        assert_eq!(restored.center_on(left), Some((-480, 470)));
+        assert_eq!(restored.center_on([0, 0, 2560, 1440]), Some((1920, 360)));
+        restored.reset_position();
+        assert_eq!(restored.center_on(left), None);
+        assert_eq!(StopButton::with_position(file.clone()).center_on(left), None);
+        std::fs::write(&file, "[1.2, 0.4]").unwrap();
+        assert_eq!(StopButton::with_position(file.clone()).center_on(left), None);
+        std::fs::write(&file, "unrecognized").unwrap();
+        StopButton::with_position(file.clone()).reset_position();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "unrecognized");
+        std::fs::remove_file(file).unwrap();
+    }
 
     /// Runs on a desktop of its own, which is never shown, so nothing appears on the user's screen.
     #[test]

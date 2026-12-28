@@ -1,16 +1,18 @@
 //! Requests to the model: what is new and a screenshot in, streamed function calls out. They go on one from the other over the
 //! connection of `conversation.rs`. Without it every request stands for itself and brings along all that is known.
-use crate::action::{ACT, Action, aside, draws, ends_the_answer, fields, how_to_write, is_step, quick_tools, steps, tools};
+use crate::action::{ACT, Action, Fields, WATCH, aside, draws, ends_the_answer, fields, how_to_write, is_step, quick_tools, second_look_tools, steps, tools};
 use crate::auth::Auth;
 use crate::config::{Api, Provider};
 use crate::frame::{FULL, Frame};
 use crate::ledger::{Hold, token_cost};
 use crate::conversation::{Answer, Line, ONCE, as_sent};
 use crate::prompts::{Case, Prompts};
-use crate::crops::{self, View};
+use crate::crops::{self, Strip, View, Whole};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
+use futures_util::stream::{FuturesOrdered, FuturesUnordered};
 use reqwest::header::AUTHORIZATION;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -36,6 +38,21 @@ pub enum ModelEv {
     Failed(String),
 }
 
+/// What the model says about the thing it presses (used for automatic second-look zoom).
+#[derive(Clone, Debug, PartialEq)]
+struct Target {
+    what: String,
+    small: bool,
+}
+
+impl Target {
+    fn of(name: &str, f: &Fields) -> Option<Self> {
+        let what = f.closed.get("target").and_then(Value::as_str).map(str::trim).filter(|w| !w.is_empty())?;
+        let presses = ["click", "double_click", "right_click"].contains(&name);
+        presses.then(|| Self { what: what.into(), small: f.closed.get("small").and_then(Value::as_bool).unwrap_or(false) })
+    }
+}
+
 /// An answer that the conversation can go on from.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Place {
@@ -46,6 +63,7 @@ pub struct Place {
 }
 
 /// A question over the line.
+#[derive(Clone)]
 pub struct Link {
     pub conn: u64,
     /// The answer it goes on from; None: a conversation begins with it.
@@ -56,6 +74,7 @@ pub struct Link {
     pub thinking: bool,
 }
 
+#[derive(Clone)]
 pub struct Ask {
     /// None: a quick question that only needs the words.
     pub frame: Option<Arc<Frame>>,
@@ -66,24 +85,41 @@ pub struct Ask {
     pub marks: (bool, bool),
     /// Parts of the screen that go along, enlarged.
     pub views: Vec<View>,
+    /// How a place has looked that the model wanted to watch (20 s memory).
+    pub film: Option<Strip>,
     /// Take the time to plan before answering.
     pub think: bool,
+    /// Answer without thinking at all (used by plain_after_ms fast fallback).
+    pub plain: bool,
     /// The size of the picture.
     pub size: (u32, u32),
+    /// Display scaling, 1.0 at 100 %.
+    pub scale: f64,
     /// None: a question that stands for itself.
     pub link: Option<Link>,
 }
 
 impl Ask {
+    pub fn images(&self) -> usize {
+        self.frame.is_some() as usize + self.back.len() + self.views.len() + self.film.as_ref().is_some_and(|f| !f.px.is_empty()) as usize
+    }
+
     /// A question that only needs the words.
     pub fn quick(text: String, marks: (bool, bool)) -> Self {
-        Self { frame: None, back: vec![], text, marks, views: vec![], think: false, size: (1920, 1080), link: None }
+        Self { frame: None, back: vec![], text, marks, views: vec![], film: None, think: false, plain: false, size: (1920, 1080), scale: 1.0, link: None }
     }
 }
 
 /// The longest silence of a request before the connection counts as dead: thinking makes none of it visible.
 const SILENT: Duration = Duration::from_secs(12);
 const SILENT_THINKING: Duration = Duration::from_secs(60);
+/// Nobody waits longer than this for a second look: then the place stays as it was.
+const SECOND_LOOK: Duration = Duration::from_millis(3500);
+const VOTES: usize = 3;
+const AGREE: i32 = 6;
+type Later = FuturesOrdered<BoxFuture<'static, ModelEv>>;
+const BEAT: Duration = Duration::from_millis(150);
+type Looked = Arc<std::sync::Mutex<Vec<Value>>>;
 
 /// Rules and functions as sent with every request, for inspection.
 pub fn fixed_part(p: &Prompts, case: Case) -> Value {
@@ -100,6 +136,7 @@ struct Pictures {
     now: Option<String>,
     back: Vec<(i32, String)>,
     views: Vec<(View, String)>,
+    film: Option<(String, Option<String>)>,
 }
 
 /// Every request brings its own credentials.
@@ -201,8 +238,13 @@ impl Reader {
         !self.lenient && !(self.calls.is_empty() && self.lists.is_empty()) && self.calls.iter().all(|c| !c.sent)
     }
 
-    /// One event of the stream.
+    /// One event of the stream (for tests without second-look target metadata).
+    #[cfg(test)]
     pub fn feed(&mut self, e: &Value, on: &mut impl FnMut(ModelEv)) -> Result<()> {
+        self.feed_targets(e, &mut |ev, _| on(ev))
+    }
+
+    fn feed_targets(&mut self, e: &Value, on: &mut impl FnMut(ModelEv, Option<Target>)) -> Result<()> {
         let ty = e["type"].as_str().unwrap_or("");
         if ty == "response.output_item.added" {
             if e["item"]["type"] == "function_call" {
@@ -212,10 +254,10 @@ impl Reader {
                     return Ok(());
                 }
                 self.all.push((s("call_id"), s("name")));
-                if !self.over() {
+                if !self.over() || aside(&s("name")) {
                     self.calls.push(Call { item: s("id"), id: s("call_id"), name: s("name"), args: String::new(), aimed: false, sent: false, grown: None });
                     if self.calls.len() > 1 {
-                        on(ModelEv::Coming);
+                        on(ModelEv::Coming, None);
                     }
                 }
             }
@@ -237,7 +279,7 @@ impl Reader {
             let List { call, args, .. } = self.lists[n].clone();
             if self.lenient && finished && steps(&args).is_empty() {
                 self.all.push((call.clone(), ACT.into()));
-                on(ModelEv::Misread { name: ACT.into(), written: args, call });
+                on(ModelEv::Misread { name: ACT.into(), written: args, call }, None);
                 return Ok(());
             }
             for (i, (text, whole)) in steps(&args).into_iter().enumerate() {
@@ -263,7 +305,7 @@ impl Reader {
                 };
                 self.calls[k].args = text.into();
                 if self.calls.len() > 1 {
-                    on(ModelEv::Coming);
+                    on(ModelEv::Coming, None);
                 }
                 if !self.calls[k].sent {
                     self.advance(k, whole, on)?;
@@ -272,7 +314,7 @@ impl Reader {
             return Ok(());
         }
         if self.calls.len() > 1 {
-            on(ModelEv::Coming);
+            on(ModelEv::Coming, None);
         }
         let Some(k) = self.calls.iter().position(|c| c.item == id) else { return Ok(()) };
         add(&mut self.calls[k].args);
@@ -280,16 +322,16 @@ impl Reader {
     }
 
     /// More of this call has arrived.
-    fn advance(&mut self, k: usize, finished: bool, on: &mut impl FnMut(ModelEv)) -> Result<()> {
+    fn advance(&mut self, k: usize, finished: bool, on: &mut impl FnMut(ModelEv, Option<Target>)) -> Result<()> {
         let (c, lenient) = (&mut self.calls[k], self.lenient);
         let all = fields(&c.args);
         let f = &all.closed;
         let n = |k: &str| f.get(k).and_then(Value::as_f64).map(|v| v.round() as i32);
         // for a mark, x and y say where to write, not where the pointer has to go
-        let presses = !draws(&c.name) && c.name != "look_closer" && (!lenient || is_step(&c.name));
+        let presses = !draws(&c.name) && !["look_closer", WATCH].contains(&c.name.as_str()) && (!lenient || is_step(&c.name));
         if !c.aimed && presses && let (Some(x), Some(y)) = (n("x"), n("y")) {
             c.aimed = true;
-            on(ModelEv::Aim { x, y });
+            on(ModelEv::Aim { x, y }, None);
         }
         if !c.sent {
             let read = Action::from_fields(&c.name, f).or_else(|| lenient.then(|| Action::mended(&c.name, f))?);
@@ -297,13 +339,13 @@ impl Reader {
                 // these have no fields, so only trust them once their (empty) arguments are complete
                 Some(action) if finished || !matches!(action, Action::Done | Action::LookCloser { .. } | Action::Release) => {
                     c.sent = true;
-                    on(ModelEv::Call { action, call: c.id.clone() });
+                    on(ModelEv::Call { action, call: c.id.clone() }, Target::of(&c.name, &all));
                 }
                 Some(_) => {}
                 None => {
                     if let Some(action) = Action::growing(&c.name, &all).filter(|a| c.grown.as_ref() != Some(a)) {
                         c.grown = Some(action.clone());
-                        on(ModelEv::Growing { action });
+                        on(ModelEv::Growing { action }, None);
                     }
                 }
             }
@@ -312,11 +354,11 @@ impl Reader {
             if let Some(action) = c.grown.take() {
                 // several calls at a time may be sloppy; what is on the screen already is good enough
                 c.sent = true;
-                on(ModelEv::Call { action, call: c.id.clone() });
+                on(ModelEv::Call { action, call: c.id.clone() }, None);
             } else if lenient {
                 c.sent = true;
                 self.broken |= !draws(&c.name) && !aside(&c.name);
-                on(ModelEv::Misread { name: c.name.clone(), written: c.args.clone(), call: c.id.clone() });
+                on(ModelEv::Misread { name: c.name.clone(), written: c.args.clone(), call: c.id.clone() }, None);
             } else if !draws(&c.name) {
                 bail!("无法识别的动作 {}", c.name);
             }
@@ -329,6 +371,7 @@ impl Vision {
     /// The size in which the model gets to see this. `small`: as small as is enough to find the way.
     pub fn size(&self, f: &Frame, small: bool) -> (u32, u32) {
         match self.provider.api {
+            Api::DeepSeek if small => crops::kept_height(f.w, f.h, self.provider.small_height),
             _ if small => f.size_in(self.provider.small_height),
             Api::OpenAi => f.size_in(FULL),
             Api::DeepSeek => crops::kept(f.w, f.h, 1.0),
@@ -386,8 +429,8 @@ impl Vision {
         let m = &self.provider;
         // OpenAI remembers the conversation: the setting it began with stays, or everything before would have to be read anew
         let remembers = m.api == Api::OpenAi;
-        // a quick question has to be quick
-        let effort = if !remembers && a.frame.is_none() { "none" } else if a.think && (a.link.is_none() || !remembers) { &m.think } else { &m.effort };
+        // a quick or plain fallback question has to be quick
+        let effort = if !remembers && (a.frame.is_none() || a.plain) { "none" } else if a.think && (a.link.is_none() || !remembers) { &m.think } else { &m.effort };
         let mut b = json!({"model": m.model, "stream": true, "reasoning": {"effort": effort}, "tool_choice": "required"});
         let mut set = |k: &str, v: Value| drop(b.as_object_mut().expect("object").insert(k.into(), v));
         if remembers {
@@ -424,6 +467,12 @@ impl Vision {
                 part
             }));
         }
+        if let Some((text, url)) = &see.film {
+            content.extend(picture(text.clone(), url.as_deref().unwrap_or("")).into_iter().take(1 + url.is_some() as usize).map(|mut part| {
+                part[ONCE] = json!(true);
+                part
+            }));
+        }
         // the whole screen comes last: on it the model says where to press
         if let Some(url) = &see.now {
             content.extend(picture(format!("Screen now, {}x{} pixels:", a.size.0, a.size.1), url));
@@ -445,22 +494,102 @@ impl Vision {
         p.told(error)
     }
 
-    async fn run(&self, mut a: Ask, hold: Hold, size: &mut (u32, u32), on: &mut impl FnMut((u32, u32), ModelEv)) -> Result<()> {
+    /// Where on this enlarged part of the screen the thing really is. None: it says that it is not there, or does not say where.
+    async fn find(&self, picture: &str, (w, h): (u32, u32), what: &str, hold: Hold) -> Result<Option<(f64, f64)>> {
+        let p = &self.prompts;
+        let content = json!([{"type": "input_text", "text": p.tool("second_look_target").replace("{target}", what)}, {"type": "input_text", "text": format!("{w}x{h} pixels:")},
+            {"type": "input_image", "image_url": picture, "detail": "original"}]);
+        let body = json!({"model": self.provider.model, "reasoning": {"effort": "none"}, "tool_choice": "required", "instructions": p.tool("second_look"),
+            "tools": second_look_tools(p), "input": [{"role": "user", "content": content}]});
+        let r: Value = self.send(body).await?.json().await?;
+        hold.settle(token_cost(&self.provider.model, &self.provider.price, "", &r["usage"]), json!({"model": self.provider.model, "second_look": true, "usage": r["usage"]}));
+        let call = r["output"].as_array().into_iter().flatten().find(|o| o["type"] == "function_call" && o["name"] == "point");
+        let Some(f) = call.and_then(|c| c["arguments"].as_str()).map(|a| fields(a).closed) else { return Ok(None) };
+        let on = |k: &str, most: u32| f.get(k).and_then(Value::as_f64).filter(|v| (0.0..=most as f64).contains(v));
+        Ok(on("x", w).zip(on("y", h)))
+    }
+
+    /// The same step, but at the place where an automatic magnified second look finds its target.
+    async fn look_twice(self, whole: Whole, frame: Arc<Frame>, action: Action, call: String, target: Target, holds: Vec<Hold>, looked: Looked) -> ModelEv {
+        let (t0, at) = (Instant::now(), action.point().unwrap_or_default());
+        let (near, quality) = (whole.near(at), self.quality);
+        let near_by = |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs() <= AGREE && (a.1 - b.1).abs() <= AGREE;
+        let (mut said, mut trouble) = (vec![], vec![]);
+        let asking = async {
+            let part = near.clone();
+            let picture = match tokio::task::spawn_blocking(move || part.jpeg(&frame, quality).map(|j| url(&j))).await {
+                Ok(Ok(p)) => p,
+                e => {
+                    trouble.push(format!("{e:?}"));
+                    return false;
+                }
+            };
+            let mut all: FuturesUnordered<_> = holds.into_iter().map(|h| self.find(&picture, near.size, &target.what, h)).collect();
+            while let Some(r) = all.next().await {
+                let to = match r {
+                    Ok(Some(p)) => whole.on_whole(&near, p),
+                    Ok(None) => at,
+                    Err(e) => {
+                        trouble.push(self.auth.redact(&format!("{e:#}")));
+                        continue;
+                    }
+                };
+                said.push(to);
+                if near_by(to, at) {
+                    said = vec![to];
+                    return true;
+                }
+                if let Some(o) = said[..said.len() - 1].iter().find(|o| near_by(**o, to)) {
+                    said = vec![((o.0 + to.0) / 2, (o.1 + to.1) / 2)];
+                    return true;
+                }
+            }
+            false
+        };
+        let agreed = tokio::time::timeout(SECOND_LOOK, asking).await;
+        let to = said.iter().copied().min_by_key(|p: &(i32, i32)| (p.0 - at.0).abs() + (p.1 - at.1).abs()).unwrap_or(at);
+        looked.lock().unwrap().push(json!({"ms": t0.elapsed().as_millis() as u64, "moved": [to.0 - at.0, to.1 - at.1], "agreed": agreed.ok(), "trouble": trouble}));
+        ModelEv::Call { action: action.with_points(|_| to), call }
+    }
+
+    async fn run(&self, a: Ask, hold: Hold, size: &mut (u32, u32), on: &mut impl FnMut((u32, u32), ModelEv)) -> Result<()> {
+        let (mut later, looked) = (Later::new(), Looked::default());
+        let mut end = self.read(a, hold, size, on, &mut later, &looked).await;
+        while !later.is_empty() {
+            tokio::select! {
+                Some(e) = later.next() => on(*size, e),
+                () = tokio::time::sleep(BEAT) => on(*size, ModelEv::Coming),
+            }
+        }
+        let looked = std::mem::take(&mut *looked.lock().unwrap());
+        if let Ok(ModelEv::End { usage, .. }) = &mut end && !looked.is_empty() {
+            usage["second_looks"] = json!(looked);
+        }
+        on(*size, end?);
+        Ok(())
+    }
+
+    async fn read(&self, mut a: Ask, hold: Hold, size: &mut (u32, u32), on: &mut impl FnMut((u32, u32), ModelEv), later: &mut Later, looked: &Looked) -> Result<ModelEv> {
         let t0 = Instant::now();
-        let (quality, frame, back, views) = (self.quality, a.frame.clone(), std::mem::take(&mut a.back), std::mem::take(&mut a.views));
-        let silent = if a.think || self.provider.ponders() { SILENT_THINKING } else { SILENT };
+        let (quality, frame, back, views, film) = (self.quality, a.frame.clone(), std::mem::take(&mut a.back), std::mem::take(&mut a.views), a.film.take());
+        let silent = if a.think || (self.provider.ponders() && !a.plain) { SILENT_THINKING } else { SILENT };
         *size = a.size;
         let whole = a.size;
+        let twice = frame.clone().filter(|_| self.provider.second_look).map(|f| (Whole { screen: (f.w, f.h), sent: whole, scale: a.scale }, f));
         let see = tokio::task::spawn_blocking(move || {
             let mut see = Pictures { back: back.iter().map(|(id, jpeg)| (*id, url(jpeg))).collect(), ..Pictures::default() };
             if let Some(f) = frame {
                 see.now = Some(url(&f.jpeg_in(quality, whole)?));
                 see.views = views.into_iter().map(|v| v.jpeg(&f, quality).map(|j| (v, url(&j)))).collect::<Result<_>>()?;
             }
+            if let Some(s) = film {
+                let pic = if s.px.is_empty() { None } else { Some(url(&s.jpeg(quality)?)) };
+                see.film = Some((s.text, pic));
+            }
             anyhow::Ok(see)
         })
         .await??;
-        let kb = see.now.iter().chain(see.views.iter().map(|v| &v.1)).map(|u| u.len()).sum::<usize>() / 1024;
+        let kb = see.now.iter().chain(see.views.iter().map(|v| &v.1)).chain(see.film.iter().filter_map(|f| f.1.as_ref())).map(|u| u.len()).sum::<usize>() / 1024;
         let encoded = t0.elapsed().as_millis() as u64;
         let mut body = self.body(&a, &see);
         if let Some(p) = self.auth.plan() {
@@ -482,7 +611,20 @@ impl Vision {
 
         let mut reader = if self.lenient() { Reader::lenient() } else { Reader::default() };
         let mut hold = Some(hold);
-        while let Some(e) = tokio::time::timeout(silent, pieces.next()).await.context("回答中断")?? {
+        let mut row = Row::default();
+        loop {
+            let next = tokio::select! {
+                Some(e) = later.next(), if !later.is_empty() => {
+                    on(*size, e);
+                    continue;
+                }
+                () = tokio::time::sleep(BEAT), if !later.is_empty() => {
+                    on(*size, ModelEv::Coming);
+                    continue;
+                }
+                e = tokio::time::timeout(silent, pieces.next()) => e.context("回答中断")??,
+            };
+            let Some(e) = next else { return Err(anyhow!("连接提前结束")) };
             headers.get_or_insert_with(|| t0.elapsed().as_millis() as u64);
             match e["type"].as_str().unwrap_or("") {
                 ty @ ("response.completed" | "response.incomplete" | "response.failed") => {
@@ -513,8 +655,7 @@ impl Vision {
                         (Some(l), Pieces::Line(p), Some(id)) => Some(Place { conn: l.conn, response: id.into(), lane: p.lane.clone() }),
                         _ => None,
                     };
-                    on(*size, ModelEv::End { ms: t0.elapsed().as_millis() as u64, usage, usd, tier, calls: std::mem::take(&mut reader.all), tokens, place });
-                    return Ok(());
+                    return Ok(ModelEv::End { ms: t0.elapsed().as_millis() as u64, usage, usd, tier, calls: std::mem::take(&mut reader.all), tokens, place });
                 }
                 "error" => {
                     self.told(&e)?;
@@ -524,11 +665,42 @@ impl Vision {
                     if self.lenient() {
                         on(*size, ModelEv::Alive);
                     }
-                    reader.feed(&e, &mut |e| on(*size, e))?
+                    let mut came = vec![];
+                    let read = reader.feed_targets(&e, &mut |ev, target| came.push((ev, target)));
+                    for (ev, target) in came {
+                        let small = match (&ev, &target) {
+                            (ModelEv::Call { action, .. }, Some(t)) => t.small | row.close(action.point(), size.0),
+                            _ => false,
+                        };
+                        match (ev, target, twice.as_ref().filter(|_| small)) {
+                            (ModelEv::Call { action, call }, Some(t), Some((whole, f)))
+                                if let Some(h) = hold.as_ref().map(|h| (0..VOTES).filter_map(|_| h.another(&self.provider.model, "", 0)).collect::<Vec<_>>()).filter(|h| !h.is_empty()) =>
+                            {
+                                later.push_back(Box::pin(self.clone().look_twice(*whole, f.clone(), action, call, t, h, looked.clone())));
+                            }
+                            (ModelEv::Aim { .. }, _, _) if !later.is_empty() => {}
+                            (ev, _, _) if later.is_empty() || matches!(ev, ModelEv::Coming) => on(*size, ev),
+                            (ev, _, _) => later.push_back(Box::pin(std::future::ready(ev))),
+                        }
+                    }
+                    read?;
                 }
             }
         }
-        Err(anyhow!("连接提前结束"))
+    }
+}
+
+/// The places one answer presses. Several close together, such as keys in a row, are where the model can be off by one.
+#[derive(Default)]
+struct Row(Vec<(i32, i32)>);
+
+impl Row {
+    fn close(&mut self, at: Option<(i32, i32)>, width: u32) -> bool {
+        let Some(at) = at else { return false };
+        let far = |p: &(i32, i32)| (p.0 - at.0).abs().max((p.1 - at.1).abs());
+        let close = self.0.iter().any(|p| (10..=width as i32 / 12).contains(&far(p)));
+        self.0.push(at);
+        close
     }
 }
 

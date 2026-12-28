@@ -40,6 +40,12 @@ pub enum GuardEv {
     Stop,
     Toggle,
     Confirm,
+    /// Toggle microphone mute in always-on voice mode.
+    Mute,
+    /// Open the silent floating text input box (via hotkey or right-clicking the HUD icon).
+    OpenInput,
+    /// Left-clicked (without dragging) on the floating HUD icon.
+    IconClick,
     /// The key to talk with was pressed, or let go.
     Talk(bool),
     /// The key of the session hotkey with the wrong modifiers: which are missing, which are too many.
@@ -63,6 +69,8 @@ pub enum Mouse {
 pub struct Core {
     toggle: Combo,
     confirm: Combo,
+    mute: Option<Combo>,
+    type_in: Option<Combo>,
     lease: Arc<Lease>,
     marks: Watch,
     stop: StopButton,
@@ -79,7 +87,17 @@ pub struct Core {
 
 impl Core {
     pub fn new(toggle: Combo, confirm: Combo, lease: Arc<Lease>, marks: Watch, stop: StopButton) -> Self {
-        Self { toggle, confirm, lease, marks, stop, last_esc: None, swallowed: None, talk: None, talking: None, ours: 0, hidden: 0 }
+        Self { toggle, confirm, mute: None, type_in: None, lease, marks, stop, last_esc: None, swallowed: None, talk: None, talking: None, ours: 0, hidden: 0 }
+    }
+
+    /// Optional global hotkey to mute / unmute the microphone without ending the session.
+    pub fn muting_with(self, mute: Option<Combo>) -> Self {
+        Self { mute, ..self }
+    }
+
+    /// Optional global hotkey to pop up the silent floating text input box.
+    pub fn typing_with(self, type_in: Option<Combo>) -> Self {
+        Self { type_in, ..self }
     }
 
     /// The user holds this key to talk.
@@ -126,6 +144,22 @@ impl Core {
                 return ((!repeat).then_some(ev), true);
             }
         }
+        if let Some(c) = &self.mute
+            && c.mods == held
+            && c.main() == Some(vk)
+        {
+            let repeat = self.swallowed == Some(vk);
+            self.swallowed = Some(vk);
+            return ((!repeat).then_some(GuardEv::Mute), true);
+        }
+        if let Some(c) = &self.type_in
+            && c.mods == held
+            && c.main() == Some(vk)
+        {
+            let repeat = self.swallowed == Some(vk);
+            self.swallowed = Some(vk);
+            return ((!repeat).then_some(GuardEv::OpenInput), true);
+        }
         // our own hotkey still held down while its modifiers were already let go
         if self.swallowed == Some(vk) {
             return (None, true);
@@ -161,18 +195,32 @@ impl Core {
                 let v = self.lease.on_move((dx, dy), now);
                 // while the pointer is on loan it is not where the user's mouse is
                 if !v.hide {
+                    self.stop.drag(at, false);
                     self.marks.mouse_at(at.0, at.1);
                 }
                 (None, v)
             }
             Mouse::Button(b, false) => {
+                let tapped = b == 0 && self.stop.drag(at, true);
                 let hide = self.hidden & (1 << b) != 0;
                 self.hidden &= !(1 << b);
-                (None, Verdict { hide, warp: None })
+                (tapped.then_some(GuardEv::IconClick), Verdict { hide, warp: None })
             }
             Mouse::Button(b, true) => {
                 // while the pointer is on loan the user's mouse is where it was borrowed
                 let hand = self.lease.home().unwrap_or(at);
+                if b == 0 && self.lease.home().is_none() && self.stop.grab(at) {
+                    self.hidden |= 1;
+                    return (None, Verdict { hide: true, warp: None });
+                }
+                if b == 1 && self.lease.home().is_none() && self.stop.over_icon(at) {
+                    self.hidden |= 1 << 1;
+                    return (Some(GuardEv::OpenInput), Verdict { hide: true, warp: None });
+                }
+                if b == 0 && self.stop.confirm_at(hand.0, hand.1) {
+                    self.hidden |= 1;
+                    return (Some(GuardEv::Confirm), Verdict { hide: true, warp: None });
+                }
                 if b == 0 && self.stop.at(hand.0, hand.1) {
                     self.hidden |= 1;
                     return (Some(GuardEv::Halt), Verdict { hide: true, warp: None });
@@ -323,6 +371,24 @@ mod tests {
 
     fn core() -> Desk {
         with_marks(Watch::default())
+    }
+
+    #[test]
+    fn waveform_drag_preserves_grab_offset_and_swallows_only_the_click() {
+        let stop = StopButton::default();
+        let (mut desk, now) = (with(Watch::default(), stop.clone()), Instant::now());
+        stop.icon(Some((100, 80, 22)));
+        let hidden = || Verdict { hide: true, warp: None };
+        let core = &mut desk.c;
+        assert!(!stop.grab((121, 101)));
+        assert_eq!(core.mouse(Mouse::Button(0, true), (107, 78), false, now), (None, hidden()));
+        assert_eq!(core.mouse(Mouse::Move(50, 50), (157, 128), false, now), (None, Verdict::default()));
+        assert_eq!(stop.center_on([0, 0, 1920, 1080]), Some((150, 130)));
+        assert_eq!(core.mouse(Mouse::Button(0, false), (160, 130), false, now), (None, hidden()));
+        core.mouse(Mouse::Move(1, 1), (161, 131), false, now);
+        assert_eq!(stop.center_on([0, 0, 1920, 1080]), Some((153, 132)));
+        stop.icon(None);
+        assert!(!stop.grab((100, 80)));
     }
 
     #[test]
@@ -501,6 +567,41 @@ mod tests {
         assert_eq!(c.key(ESC, true, false, t + s(900)).0, Some(GuardEv::Stop));
         assert_eq!(c.key(ESC, true, false, t + s(3000)).0, None);
         assert_eq!(c.key(ESC, true, false, t + s(4200)).0, None, "too slow");
+    }
+
+    #[test]
+    fn mute_hotkey_swallows_key_and_never_takes_over() {
+        let mut c = core();
+        c.c = c.c.muting_with(Some(Combo::parse("ctrl+alt+shift+m").unwrap()));
+        let t = Instant::now();
+        for k in [0xA2, 0xA4, 0xA0] {
+            assert_eq!(c.key(k, true, false, t), (None, false));
+        }
+        let m = vk("m").unwrap();
+        assert_eq!(c.key(m, true, false, t), (Some(GuardEv::Mute), true));
+        assert_eq!(c.key(m, true, false, t), (None, true), "auto-repeat ignored");
+        assert_eq!(c.key(m, false, false, t), (None, true));
+    }
+
+    #[test]
+    fn type_in_hotkey_and_right_click_icon_open_silent_input() {
+        let stop = StopButton::default();
+        let (mut c, t) = (with(Watch::default(), stop.clone()), Instant::now());
+        c.c = c.c.typing_with(Some(Combo::parse("ctrl+alt+shift+t").unwrap()));
+        stop.icon(Some((100, 80, 22)));
+        let hidden = || Verdict { hide: true, warp: None };
+        assert_eq!(c.c.mouse(Mouse::Button(1, true), (100, 80), false, t), (Some(GuardEv::OpenInput), hidden()));
+        assert_eq!(c.c.mouse(Mouse::Button(1, false), (100, 80), false, t), (None, hidden()));
+        // Clean left-click (no drag) on the icon emits IconClick to wake from standby.
+        assert_eq!(c.c.mouse(Mouse::Button(0, true), (100, 80), false, t), (None, hidden()));
+        assert_eq!(c.c.mouse(Mouse::Button(0, false), (101, 80), false, t), (Some(GuardEv::IconClick), hidden()));
+        for k in [0xA2, 0xA4, 0xA0] {
+            assert_eq!(c.key(k, true, false, t), (None, false));
+        }
+        let tk = vk("t").unwrap();
+        assert_eq!(c.key(tk, true, false, t), (Some(GuardEv::OpenInput), true));
+        assert_eq!(c.key(tk, true, false, t), (None, true));
+        assert_eq!(c.key(tk, false, false, t), (None, true));
     }
 
     #[test]

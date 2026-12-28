@@ -74,6 +74,13 @@ impl Monitor {
         (self.voiced, self.loudest, self.told) = (0, 0.0, false);
     }
 
+    /// A rejected voice is expected, not a sign that the input has stalled.
+    pub fn filtered(&mut self, now: Instant) {
+        self.since = now;
+        self.voiced = 0;
+        self.loudest = 0.0;
+    }
+
     /// The finished caption, once the speaker has paused.
     pub fn caption(&mut self, now: Instant) -> Option<String> {
         if self.caption.is_empty() || now - self.caption_at < CAPTION_GAP {
@@ -83,6 +90,11 @@ impl Monitor {
         let said = std::mem::take(&mut self.caption);
         let said = said.trim_start_matches(|c: char| !c.is_alphanumeric());
         (!said.is_empty()).then(|| format!("听到：{said}{ours}"))
+    }
+
+    /// Live speech text currently being heard, before silence finalizes the caption line.
+    pub fn current_caption(&self) -> &str {
+        self.caption.trim()
     }
 
     pub fn live_line(&self, paused: bool) -> String {
@@ -136,6 +148,18 @@ mod tests {
         assert_eq!(after(0.004, 150, 6), Some(Hint::Quiet));
         assert_eq!(after(0.2, 60, 6), Some(Hint::Unheard));
         assert_eq!(after(0.2, 10, 6), None, "a knock is not speech");
+    }
+
+    #[test]
+    fn blocked_voices_do_not_trigger_a_broken_microphone_hint() {
+        let t = Instant::now();
+        let mut m = Monitor::new(t);
+        (0..150).for_each(|_| m.level(0.1));
+        m.filtered(t + Duration::from_secs(5));
+        assert_eq!(m.hint(t + Duration::from_secs(7)), None);
+        assert!(m.current_caption().is_empty());
+        (0..150).for_each(|_| m.level(0.1));
+        assert_eq!(m.hint(t + Duration::from_secs(12)), Some(Hint::Unheard));
     }
 
     #[test]

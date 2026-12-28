@@ -41,17 +41,40 @@ fn rig(name: &str) -> Rig {
     let store = Arc::new(FrameStore::default());
     store.push(flat(1920, 1080, 200));
     let ((jtx, jobs), (tx, _ev)) = (channel(), mpsc::unbounded_channel());
-    let opts = Opts { source: Source::Mic(String::new()), sim: None, execute: true, early_audio: false, once: None, autostart: false, mic: String::new(), touch: Default::default(), say: Default::default() };
+    let opts = Opts { mic_override: None, source: Source::Mic(String::new()), sim: None, execute: true, early_audio: false, once: None, autostart: false, mic: String::new(), touch: Default::default(), say: Default::default() };
     let generation = Arc::new(AtomicU64::new(1));
     let ours = store.clone();
     let ink = Ink::unseen(move |areas| {
         let r = |a: &annotate::Rf| crate::frame::Rect { x0: a[0] as i32, y0: a[1] as i32, x1: a[2] as i32 + 1, y1: a[3] as i32 + 1 };
         ours.set_ours(&areas.iter().map(r).collect::<Vec<_>>())
     });
-    let mut a = Agent::new(Parts { cfg, view: Arc::new(View::new(two_screens(), 0)), log, ledger, vision: Arc::new(vision), store, pages: Default::default(), generation, next: Default::default(), tip: Default::default(), jobs: jtx, tx, ink, opts, hearing });
+    let mut a = Agent::new(Parts {
+        cfg,
+        view: Arc::new(View::new(two_screens(), 0)),
+        log,
+        ledger,
+        vision: Arc::new(vision),
+        store,
+        pages: Default::default(),
+        generation,
+        next: Default::default(),
+        tip: Default::default(),
+        jobs: jtx,
+        tx,
+        ink,
+        opts,
+        hearing,
+        tray: None,
+        execute_flag: Arc::new(AtomicBool::new(false)),
+        wake_enabled: Arc::new(AtomicBool::new(false)),
+        hud_skin: Arc::new(AtomicU8::new(0)),
+        sound_effects: Arc::new(AtomicBool::new(false)),
+        tts_reply: Arc::new(AtomicBool::new(false)),
+        hud_stop: None,
+    });
     a.greeted -= Duration::from_secs(10);
     let (audio_tx, _) = mpsc::unbounded_channel();
-    a.session = Some(Session { id: 1, stop: None, audio_tx, _audio: None, _screen: None, up: true, sees: false, notes: mpsc::unbounded_channel().0 });
+    a.session = Some(Session { id: 1, stop: None, audio_tx, local_tx: None, _voice: None, _audio: None, _screen: None, up: true, waiting_for_mic: false, sees: false, notes: mpsc::unbounded_channel().0 });
     Rig { a, jobs, _ev, dir }
 }
 
@@ -2122,6 +2145,7 @@ async fn keypad_with(name: &str, per_answer: usize, session: bool, last: Option<
         reserved: vec![],
         aimed: None,
         practice: false,
+        live_execute: None,
         last_press: Instant::now(),
         hurried: false,
         rested: false,
@@ -2150,6 +2174,7 @@ async fn keypad_with(name: &str, per_answer: usize, session: bool, last: Option<
     // one question at a time, or the answers would be handed out twice
     r.a.task.silence_looks = SILENCE_LOOKS;
     let (t0, mut asked, mut took) = (Instant::now(), 0, None);
+    let mut follow_up = false;
     // a little longer, for the end of the last answer
     while took.is_none_or(|t: Duration| t0.elapsed() < t + ms(200)) && t0.elapsed() < Duration::from_secs(30) {
         while let Ok(e) = r._ev.try_recv() {
@@ -2160,7 +2185,15 @@ async fn keypad_with(name: &str, per_answer: usize, session: bool, last: Option<
         while let Ok(q) = questions.try_recv() {
             assert_eq!(q["parallel_tool_calls"], true);
             assert_eq!(q["type"] == "response.create", session);
-            asked += 1;
+            if took.is_none() {
+                asked += 1;
+            } else {
+                // Fast encoders can send the post-action screen in the 200 ms
+                // drain below. Only one next-step check is valid after success.
+                assert_eq!(r.asked(), Some("next step"));
+                assert!(!follow_up, "more than one follow-up after k_ok");
+                follow_up = true;
+            }
         }
         if sim.state() == "k_ok" {
             took.get_or_insert(t0.elapsed());
@@ -2578,4 +2611,100 @@ fn the_size_of_a_text_is_said_where_the_usual_one_is_far_off() {
     assert!(said(3840, 2160, 1.0).contains("is 20 pixels high, and a Chinese character 9 wide"), "{}", said(3840, 2160, 1.0));
     assert!(said(1080, 1920, 1.0).contains("is 40 pixels high, and a Chinese character 18 wide"));
     assert!(said(5120, 1440, 1.0).contains("is 21 pixels high"));
+}
+
+#[tokio::test]
+async fn local_mic_loss_is_visible_and_old_audio_cannot_change_the_new_session() {
+    let mut r = rig("reconnect-hud");
+    let a = &mut r.a;
+    a.cfg.screen.hud_always = true;
+    a.hearing = Hearing::Local { cfg: Default::default() };
+    a.on(Ev::SessionAudio(0, AudioEv::Lost("old capture".into())));
+    assert!(!a.mic_lost);
+    a.on(Ev::SessionAudio(1, AudioEv::Lost("default changed".into())));
+    assert_eq!(a.bar().unwrap().text, "麦克风重连中…");
+    a.on_listen(ListenEv::Heard { text: "旧音频".into(), end_ms: 100 });
+    assert!(a.task.heard.is_empty());
+    a.on(Ev::SessionAudio(1, AudioEv::Opened(audio::MicInfo {
+        name: "headset".into(), default: true, rate: 16000, channels: 1, format: "f32".into(),
+    })));
+    a.on_listen(ListenEv::SpeakerFilter(true));
+    assert_eq!(a.bar().unwrap().text, "麦克风启动中…");
+    a.on(Ev::SessionAudio(0, AudioEv::Level(0.1)));
+    a.on_listen(ListenEv::Heard { text: "旧片段".into(), end_ms: 115 });
+    assert!(a.task.heard.is_empty());
+    assert_eq!(a.bar().unwrap().text, "麦克风启动中…");
+    a.on(Ev::SessionAudio(1, AudioEv::Level(0.0)));
+    assert_eq!(a.bar().unwrap().text, "声纹聆听中");
+    a.on_listen(ListenEv::VoiceRejected { error: false });
+    assert_eq!(a.bar().unwrap().text, "声纹未匹配");
+    assert!(a.task.heard.is_empty() && a.flights.is_empty());
+    a.on_listen(ListenEv::VoiceLevel(0.4));
+    assert_eq!(a.bar().unwrap().text, "声纹聆听中");
+    a.on_listen(ListenEv::VoiceRejected { error: true });
+    assert_eq!(a.bar().unwrap().text, "声纹检查失败");
+    a.voice_feedback.as_mut().unwrap().0 -= Duration::from_secs(2);
+    assert_eq!(a.bar().unwrap().text, "声纹聆听中");
+    let (tx, mut audio) = mpsc::unbounded_channel();
+    a.session.as_mut().unwrap().local_tx = Some(tx);
+    a.on_guard(GuardEv::Mute);
+    assert!(matches!(audio.try_recv().unwrap(), crate::local_listener::Input::Reset));
+    assert_eq!(a.bar().unwrap().text, "已闭麦");
+    a.on_listen(ListenEv::VoiceRejected { error: false });
+    assert!(a.voice_feedback.is_none());
+    a.on_listen(ListenEv::Heard { text: "闭麦".into(), end_ms: 200 });
+    assert!(a.task.heard.is_empty());
+    a.on_guard(GuardEv::Mute);
+    assert!(matches!(audio.try_recv().unwrap(), crate::local_listener::Input::Reset));
+    a.on_listen(ListenEv::Heard { text: "返回".into(), end_ms: 300 });
+    assert_eq!(a.task.heard, "返回");
+}
+
+#[tokio::test]
+async fn verified_local_control_cancels_without_waiting_or_asking() {
+    let mut r = rig("immediate-stop");
+    r.a.hearing = Hearing::Local { cfg: Default::default() };
+    r.hear("打开记事本", 0.95, 0.95);
+    let id = r.flight();
+    r.a.on_listen(ListenEv::LocalControl { phrase: "停止".into(), end_ms: 150 });
+    assert!(r.a.flights.is_empty() && r.a.stopped && r.a.task.heard.is_empty());
+    r.reply(id, Action::Click { x: 5, y: 5 });
+    assert!(r.presses().is_empty());
+    let mut r = rig("immediate-cancel");
+    r.a.hearing = Hearing::Local { cfg: Default::default() };
+    r.hear("把这条消息发出去", 0.95, 0.0);
+    r.silence(800);
+    let id = r.flight();
+    r.reply(id, Action::AskConfirm { what: "发送消息".into() });
+    assert!(r.a.confirm.is_some());
+    r.a.on_listen(ListenEv::LocalControl { phrase: "不要发送".into(), end_ms: 200 });
+    assert!(r.a.confirm.is_none() && r.a.flights.is_empty() && r.presses().is_empty());
+    assert!(!r.log().contains("the user confirmed"));
+}
+
+#[tokio::test]
+async fn local_settings_do_not_relax_an_active_session() {
+    let mut r = rig("local-settings");
+    let a = &mut r.a;
+    let path = r.dir.join("voice-settings.json");
+    let mut lv = crate::config::LocalVoice::default();
+    lv.preferences_file = path.to_string_lossy().into();
+    a.hearing = Hearing::Local { cfg: lv };
+    a.cfg.screen.hud_always = true;
+    a.voice_settings.mode = crate::voice_prefs::Mode::Noisy;
+    let mut p = crate::voice_prefs::Preferences::default();
+    p.hud.opacity = 68;
+    p.hud.edge_hide = true;
+    p.save(&path).unwrap();
+    a.on(Ev::ReloadVoice);
+    let b = a.bar().unwrap();
+    assert!(b.idle && b.hud.edge_hide && b.hud.opacity==68);
+    assert_eq!(b.text,"声纹待唤醒");
+    a.on_listen(ListenEv::VoiceIgnored("请先说唤醒词"));
+    let b = a.bar().unwrap();
+    assert_eq!(b.text, "请先说唤醒词");
+    assert!(!b.idle && a.task.heard.is_empty() && a.flights.is_empty());
+    a.session.take();
+    a.on(Ev::ReloadVoice);
+    assert_eq!(a.voice_settings.mode,crate::voice_prefs::Mode::Office);
 }

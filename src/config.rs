@@ -31,10 +31,10 @@ pub enum Speed {
     Fast,
 }
 
-section!(Hotkeys { toggle: String = "ctrl+alt+shift+f9".into(), confirm: String = "ctrl+alt+shift+enter".into(), talk: String = "f8".into() });
-section!(Audio { microphone: String = String::new() });
+section!(Hotkeys { toggle: String = "ctrl+alt+shift+f9".into(), confirm: String = "ctrl+alt+shift+enter".into(), mute: String = "ctrl+alt+shift+m".into(), type_in: String = String::new(), talk: String = "f8".into() });
+section!(Audio { microphone: String = String::new(), sound_effects: bool = false, tts_reply: bool = false });
 section!(Mouse { size: u32 = 20, rest_s: f64 = 4.0, speed: Speed = Speed::Balanced, still_ms: u64 = 50, patience_ms: u64 = 2000 });
-section!(Model { provider: String = OPENAI.into(), session: bool = true, quick: bool = true, max_parallel: usize = 3, hedge_ms: u64 = 2500 });
+section!(Model { provider: String = OPENAI.into(), session: bool = true, quick: bool = true, film: bool = true, max_parallel: usize = 3, hedge_ms: u64 = 2500 });
 
 // USD per 1M tokens of a model the program does not know; all 0: its own table counts.
 section!(Price { input: f64 = 0.0, cached: f64 = 0.0, written: f64 = 0.0, output: f64 = 0.0 });
@@ -42,6 +42,8 @@ section!(Price { input: f64 = 0.0, cached: f64 = 0.0, written: f64 = 0.0, output
 /// The built-in providers. A custom one names the one whose protocol it speaks.
 pub const OPENAI: &str = "openai";
 pub const DEEPSEEK: &str = "deepseek";
+/// Local CPU-only streaming ASR (Sherpa-ONNX + Silero VAD), zero VRAM and zero API cost.
+pub const LOCAL: &str = "local";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Api {
@@ -83,6 +85,8 @@ lines!(ProviderLines {
     small_height: u32,
     halves: bool,
     show_press: bool,
+    second_look: bool,
+    plain_after_ms: u64,
     keep_tokens: u64,
     url: String,
     key_env: String,
@@ -107,6 +111,10 @@ pub struct Provider {
     pub halves: bool,
     /// After a click that changed nothing on the screen, the place goes along with the next picture, enlarged.
     pub show_press: bool,
+    /// Before clicking a small target, take an enlarged second look at that area.
+    pub second_look: bool,
+    /// After this many ms of thinking with no action, race a fast no-thinking backup request (0 = off).
+    pub plain_after_ms: u64,
     pub keep_tokens: u64,
     pub url: String,
     /// The environment variable the key is in.
@@ -129,11 +137,11 @@ impl Provider {
         let s = String::from;
         match api {
             Api::OpenAi => Self {
-                name: s(OPENAI), api, auth: AuthMode::ApiKey, model: s("gpt-6.1-terra"), effort: s("none"), think: s("medium"), tier: s("fast"), small_height: 600, halves: false, show_press: false, keep_tokens: 32_000,
+                name: s(OPENAI), api, auth: AuthMode::ApiKey, model: s("gpt-6.1-terra"), effort: s("none"), think: s("medium"), tier: s("fast"), small_height: 600, halves: false, show_press: false, second_look: false, plain_after_ms: 0, keep_tokens: 32_000,
                 url: s(OPENAI_URL), key_env: s("OPENAI_API_KEY"), live: s("gpt-live-1.2"), transcribe: s(OPENAI), price: Price::default(),
             },
             Api::DeepSeek => Self {
-                name: s(DEEPSEEK), api, auth: AuthMode::ApiKey, model: s("deepseek-flash"), effort: s("low"), think: s("high"), tier: String::new(), small_height: 0, halves: false, show_press: true, keep_tokens: 18_000,
+                name: s(DEEPSEEK), api, auth: AuthMode::ApiKey, model: s("deepseek-flash"), effort: s("none"), think: s("high"), tier: String::new(), small_height: 0, halves: false, show_press: true, second_look: true, plain_after_ms: 4000, keep_tokens: 36_000,
                 url: s("https://api.deepseek.com"), key_env: s("DEEPSEEK_API_KEY"), live: String::new(), transcribe: s(DEEPSEEK), price: Price::default(),
             },
         }
@@ -162,6 +170,26 @@ impl Default for Provider {
 
 section!(LiveLines { watch: bool = true, decide: String = "gpt-6-luna".into(), gate: f64 = 0.6, act_gate: f64 = 0.3, ask_every_ms: u64 = 1000, pause_ms: u64 = 700, url: Option<String> = None, key_env: Option<String> = None });
 
+section!(LocalVoice {
+    dll_dir: String = "sherpa".into(),
+    model_dir: String = "models/zipformer".into(),
+    vad_model: String = "models/silero_vad.onnx".into(),
+    denoise_model: String = "models/gtcrn_simple.onnx".into(),
+    speaker_model: String = "models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx".into(),
+    speaker_profile: String = "voiceprint.dat".into(),
+    preferences_file: String = "voice-settings.json".into(),
+    speaker_threshold: f32 = 0.50,
+    threads: u32 = 2,
+    low_priority: bool = true,
+    vad_threshold: f32 = 0.5,
+    min_silence_s: f32 = 0.45,
+    endpoint_pause_s: f32 = 0.8,
+    hotwords_file: String = String::new(),
+    hotwords_score: f32 = 1.5,
+    wake_words: Vec<String> = vec![],
+    wake_window_s: u64 = 15,
+});
+
 /// How the model that listens is reached, and what it does.
 #[derive(Clone, Debug, Default)]
 pub struct Live {
@@ -170,6 +198,7 @@ pub struct Live {
     pub decide: String,
     pub url: String,
     pub key_env: String,
+    pub local: Option<LocalVoice>,
 }
 
 lines!(TranscribeLines { model: String, url: String, key_env: String, languages: Vec<String>, keywords: Vec<String>, usd_per_hour: f64 });
@@ -196,8 +225,8 @@ impl Budget {
         if self.daily_usd > 0.0 || self.total_usd > 0.0 { self.clone() } else { Self { daily_usd: 3.0, total_usd: 0.0 } }
     }
 }
-section!(Screen { stop_button: bool = true, fps: u32 = 30, jpeg_quality: u8 = 85, quiet_ms: u64 = 150, first_change_ms: u64 = 350, max_settle_ms: u64 = 1500 });
-section!(Session { ask_first: bool = true, away_s: u64 = 1800, task_clear_s: u64 = 45, wait_screen_s: u64 = 600, check_steps: usize = 40 });
+section!(Screen { stop_button: bool = true, hud_always: bool = false, hud_skin: String = "wave".into(), allow_recording: bool = false, uia_hints: bool = false, privacy_mask: Vec<String> = vec![], fps: u32 = 30, jpeg_quality: u8 = 85, quiet_ms: u64 = 150, first_change_ms: u64 = 350, max_settle_ms: u64 = 1500 });
+section!(Session { ask_first: bool = true, shortcuts_file: String = String::new(), memory_file: String = String::new(), away_s: u64 = 1800, task_clear_s: u64 = 45, wait_screen_s: u64 = 600, check_steps: usize = 40 });
 section!(Log { dir: String = "logs".into(), text: bool = false, keep_days: u64 = 14, max_total_mb: u64 = 200 });
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -214,6 +243,7 @@ pub struct Config {
     #[serde(skip)]
     pub provider: Provider,
     pub live: LiveLines,
+    pub local_voice: LocalVoice,
     transcribe: BTreeMap<String, TranscribeLines>,
     pub budget: Budget,
     pub screen: Screen,
@@ -227,7 +257,21 @@ pub struct Config {
 impl Config {
     /// Files and folders named in the settings, seen from the folder these are in.
     pub fn beside(mut self, dir: &Path) -> Self {
-        self.log.dir = dir.join(&self.log.dir).to_string_lossy().into_owned();
+        let resolve = |p: &str| {
+            let trimmed = p.trim();
+            if trimmed.is_empty() { String::new() } else { dir.join(trimmed).to_string_lossy().into_owned() }
+        };
+        self.log.dir = resolve(&self.log.dir);
+        self.local_voice.dll_dir = resolve(&self.local_voice.dll_dir);
+        self.local_voice.model_dir = resolve(&self.local_voice.model_dir);
+        self.local_voice.vad_model = resolve(&self.local_voice.vad_model);
+        self.local_voice.denoise_model = resolve(&self.local_voice.denoise_model);
+        self.local_voice.speaker_model = resolve(&self.local_voice.speaker_model);
+        self.local_voice.speaker_profile = resolve(&self.local_voice.speaker_profile);
+        self.local_voice.preferences_file = resolve(&self.local_voice.preferences_file);
+        self.local_voice.hotwords_file = resolve(&self.local_voice.hotwords_file);
+        self.session.shortcuts_file = resolve(&self.session.shortcuts_file);
+        self.session.memory_file = resolve(&self.session.memory_file);
         self.env_file = dir.join(".env");
         self
     }
@@ -288,6 +332,8 @@ impl Config {
             small_height: l.small_height.unwrap_or(base.small_height),
             halves: l.halves.unwrap_or(base.halves),
             show_press: l.show_press.unwrap_or(base.show_press),
+            second_look: l.second_look.unwrap_or(base.second_look) && api == Api::DeepSeek,
+            plain_after_ms: if api == Api::DeepSeek { l.plain_after_ms.unwrap_or(base.plain_after_ms) } else { 0 },
             keep_tokens: l.keep_tokens.unwrap_or(base.keep_tokens),
             url: l.url.unwrap_or(base.url),
             key_env: l.key_env.unwrap_or(base.key_env),
@@ -297,16 +343,30 @@ impl Config {
         })
     }
 
-    /// The always-on speech model, if there is to be one. It is OpenAI's, whoever the provider is.
+    /// The always-on speech model, if there is to be one. "local" runs Sherpa-ONNX locally on CPU; any other non-empty name is OpenAI Live.
     pub fn duplex(&self) -> Option<Live> {
+        if self.provider.live.is_empty() {
+            return None;
+        }
+        if self.provider.live.eq_ignore_ascii_case(LOCAL) {
+            return Some(Live {
+                model: LOCAL.into(),
+                watch: false,
+                decide: String::new(),
+                url: String::new(),
+                key_env: String::new(),
+                local: Some(self.local_voice.clone()),
+            });
+        }
         let l = &self.live;
         let home = if self.provider.api == Api::OpenAi { self.provider.clone() } else { self.named(OPENAI).unwrap_or_default() };
-        (!self.provider.live.is_empty()).then(|| Live {
+        Some(Live {
             model: self.provider.live.clone(),
             watch: l.watch,
             decide: l.decide.clone(),
             url: l.url.clone().unwrap_or(home.url),
             key_env: l.key_env.clone().unwrap_or(home.key_env),
+            local: None,
         })
     }
 
@@ -336,7 +396,8 @@ impl Config {
         if let Some(n) = self.transcribe.keys().find(|n| Api::named(n).is_none()) {
             return Err(format!("[transcribe.{n}] 不支持，可用：{OPENAI}、{DEEPSEEK}"));
         }
-        for (place, url) in [(section.as_str(), &b.url), ("[live]", live.as_ref().map_or(&b.url, |l| &l.url)), ("[transcribe]", &transcriber.url)] {
+        let remote_live = live.as_ref().filter(|l| l.local.is_none());
+        for (place, url) in [(section.as_str(), &b.url), ("[live]", remote_live.map_or(&b.url, |l| &l.url)), ("[transcribe]", &transcriber.url)] {
             if !(url.starts_with("https://") || url.starts_with("http://")) {
                 return Err(format!("{place} url 应以 https:// 或 http:// 开头，当前为 \"{url}\""));
             }
@@ -347,10 +408,35 @@ impl Config {
         if b.auth == AuthMode::Chatgpt && (b.api != Api::OpenAi || b.url.trim_end_matches('/') != OPENAI_URL) {
             return Err(format!("{section} auth = \"chatgpt\" 只能用于 {OPENAI}，且 url 必须是 {OPENAI_URL}"));
         }
-        for (place, key) in [(section.as_str(), &b.key_env), ("[live]", live.as_ref().map_or(&b.key_env, |l| &l.key_env)), ("[transcribe]", &transcriber.key_env)] {
+        for (place, key) in [(section.as_str(), &b.key_env), ("[live]", remote_live.map_or(&b.key_env, |l| &l.key_env)), ("[transcribe]", &transcriber.key_env)] {
             if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || key.starts_with("sk") {
                 return Err(format!("{place} key_env 应为环境变量名，例如 \"{}\"，不能是 key 本身", Provider::of(b.api).key_env));
             }
+        }
+        let lv = &self.local_voice;
+        if !(0.15..=0.90).contains(&lv.speaker_threshold) {
+            return Err(format!("[local_voice] speaker_threshold 取值范围为 0.15–0.90，当前为 {}", lv.speaker_threshold));
+        }
+        if lv.speaker_profile.trim().is_empty() {
+            return Err("[local_voice] speaker_profile 不能为空".into());
+        }
+        if lv.preferences_file.trim().is_empty() {
+            return Err("[local_voice] preferences_file 不能为空".into());
+        }
+        if !(1..=16).contains(&lv.threads) {
+            return Err(format!("[local_voice] threads 取值范围为 1–16，当前为 {}", lv.threads));
+        }
+        if !(0.05..=0.95).contains(&lv.vad_threshold) {
+            return Err(format!("[local_voice] vad_threshold 取值范围为 0.05–0.95，当前为 {}", lv.vad_threshold));
+        }
+        if !(0.1..=5.0).contains(&lv.min_silence_s) {
+            return Err(format!("[local_voice] min_silence_s 取值范围为 0.1–5.0，当前为 {}", lv.min_silence_s));
+        }
+        if !(0.2..=5.0).contains(&lv.endpoint_pause_s) {
+            return Err(format!("[local_voice] endpoint_pause_s 取值范围为 0.2–5.0，当前为 {}", lv.endpoint_pause_s));
+        }
+        if !(0.0..=10.0).contains(&lv.hotwords_score) {
+            return Err(format!("[local_voice] hotwords_score 取值范围为 0.0–10.0，当前为 {}", lv.hotwords_score));
         }
         if b.api == Api::DeepSeek && !b.tier.is_empty() {
             return Err(format!("{section} tier 只用于 {OPENAI}"));
@@ -369,6 +455,9 @@ impl Config {
         }
         if !(1..=60).contains(&self.screen.fps) {
             return Err(format!("[screen] fps 取值范围为 1–60，当前为 {}", self.screen.fps));
+        }
+        if !matches!(self.screen.hud_skin.trim().to_lowercase().as_str(), "wave" | "aurora" | "cloud") {
+            return Err(format!("[screen] hud_skin 应为 \"aurora\" 或 \"wave\"，当前为 \"{}\"", self.screen.hud_skin));
         }
         if b.small_height != 0 && !(300..=1080).contains(&b.small_height) {
             return Err(format!("{section} small_height 应为 0 或 300–1080，当前为 {}", b.small_height));
@@ -390,6 +479,18 @@ impl Config {
         let k = &self.hotkeys;
         for (name, combo) in [("toggle", &k.toggle), ("confirm", &k.confirm), ("talk", &k.talk)] {
             crate::keys::Combo::parse(combo).map_err(|_| format!("[hotkeys] {name} = \"{combo}\" 含有未知按键，格式如 \"ctrl+alt+shift+f9\""))?;
+        }
+        if !k.mute.trim().is_empty() {
+            let mute = crate::keys::Combo::parse(&k.mute).map_err(|_| format!("[hotkeys] mute = \"{}\" 含有未知按键，格式如 \"ctrl+alt+shift+m\"", k.mute))?;
+            if mute.main().is_none() {
+                return Err(format!("[hotkeys] mute = \"{}\" 需包含一个非修饰键，或设为空字符串 \"\" 禁用", k.mute));
+            }
+        }
+        if !k.type_in.trim().is_empty() {
+            let ti = crate::keys::Combo::parse(&k.type_in).map_err(|_| format!("[hotkeys] type_in = \"{}\" 含有未知按键，格式如 \"ctrl+alt+shift+t\"", k.type_in))?;
+            if ti.main().is_none() {
+                return Err(format!("[hotkeys] type_in = \"{}\" 需包含一个非修饰键，或设为空字符串 \"\" 禁用", k.type_in));
+            }
         }
         let talk = crate::keys::Combo::parse(&k.talk).expect("just read");
         // Ctrl or Alt would be down while the executor goes on with its work, and turn what it types into shortcuts
@@ -417,7 +518,7 @@ mod tests {
             file.model.provider = provider.into();
             let file = file.settle(None).unwrap();
             let bare = read(&format!("[model]\nprovider = \"{provider}\"")).unwrap();
-            let all = |c: &Config| format!("{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}", c.provider, c.duplex(), (c.live.gate, c.live.act_gate, c.live.ask_every_ms, c.live.pause_ms), c.model, c.hotkeys, c.mouse, c.screen, c.session, c.audio, (&c.budget, &c.log));
+            let all = |c: &Config| format!("{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}", c.provider, c.duplex(), (c.live.gate, c.live.act_gate, c.live.ask_every_ms, c.live.pause_ms), c.local_voice, c.model, c.hotkeys, c.mouse, c.screen, c.session, c.audio, (&c.budget, &c.log));
             assert_eq!(all(&file), all(&bare));
             let (mut a, b) = (file.transcriber().unwrap(), bare.transcriber().unwrap());
             if provider == OPENAI {
@@ -447,6 +548,12 @@ mod tests {
         let c = read("[provider.openai]\nurl = \"https://proxy/v1\"").unwrap();
         assert_eq!((c.duplex().unwrap().url.as_str(), c.transcriber().unwrap().url.as_str()), ("https://proxy/v1", "https://proxy/v1"));
         assert!(read("[provider.openai]\nlive = \"\"").unwrap().duplex().is_none());
+        // local live voice works with deepseek without any OpenAI key or url
+        let c = read("[model]\nprovider = \"deepseek\"\n[provider.deepseek]\nlive = \"local\"\n[local_voice]\nwake_words = [\"小手\", \"助手\"]\nthreads = 2").unwrap();
+        let local = c.duplex().unwrap();
+        assert_eq!(local.model, "local");
+        assert!(!local.watch && local.key_env.is_empty());
+        assert_eq!(local.local.unwrap().wake_words, ["小手", "助手"]);
     }
 
     #[test]

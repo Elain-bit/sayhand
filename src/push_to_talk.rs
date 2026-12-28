@@ -10,6 +10,8 @@ pub enum Hearing {
     /// A model listens all the time, also while the executor is at work. All that comes from it is `ListenEv`: one of another maker needs a
     /// module like `listener` that sends these, and a place here.
     Always { live: crate::config::Live, key: crate::key::Key, http: reqwest::Client },
+    /// Local CPU-only Sherpa-ONNX streaming ASR + Silero VAD, zero VRAM and zero API cost.
+    Local { cfg: crate::config::LocalVoice },
     /// They come as whole sentences. Without anybody to write down what is said, the user can only type.
     Held(Option<Arc<Transcriber>>),
 }
@@ -94,7 +96,11 @@ impl Agent {
         match &self.hearing {
             Hearing::Held(Some(_)) => format!("按住 {} 说话或{typing}", keys::pretty(&self.cfg.hotkeys.talk)),
             Hearing::Held(None) => typing.into(),
-            Hearing::Always { .. } => "直接说话".into(),
+            Hearing::Local { cfg } if self.wake_enabled.load(Ordering::Relaxed) => {
+                let words = crate::local_listener::effective_wake_words(cfg, true);
+                format!("喊唤醒词（{}）说话", words.join(" / "))
+            }
+            Hearing::Always { .. } | Hearing::Local { .. } => "直接说话".into(),
         }
     }
 
@@ -103,7 +109,7 @@ impl Agent {
         match &self.hearing {
             Hearing::Held(Some(_)) => (format!("按住 {} 说", keys::pretty(&self.cfg.hotkeys.talk)), "（或输入）"),
             Hearing::Held(None) => ("在终端输入".into(), ""),
-            Hearing::Always { .. } => ("说".into(), ""),
+            Hearing::Always { .. } | Hearing::Local { .. } => ("说".into(), ""),
         }
     }
 

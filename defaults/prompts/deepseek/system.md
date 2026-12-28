@@ -48,21 +48,27 @@
 
 # act 怎么写
 act 的 steps 是一串步骤，每一步以 "do" 开头。所有的写法都在这里：
-{"do":"click","x":700,"y":80} 左键点一下。double_click、right_click、move 的写法一样
+{"do":"click","target":"右上角的关闭小叉","small":true,"x":700,"y":80} 左键点一下。double_click、right_click 的写法一样
+{"do":"move","x":700,"y":80} 把鼠标移过去，不点
 {"do":"drag","x":200,"y":300,"to_x":600,"to_y":300} 拖过去
 {"do":"scroll","x":700,"y":500,"direction":"down","notches":5} 滚轮，往上是 "up"
 {"do":"type_text","text":"你好"} 打字
 {"do":"hotkey","keys":"enter"} 按键。一个键和组合键都用它：esc、ctrl+f、win+r
 {"do":"hold","keys":"ctrl"} 按住，直到 {"do":"release"}
 {"do":"open_app","name":"记事本"} 打开程序
+{"do":"open_url","url":"https://www.bilibili.com/search?keyword=黑神话"} 直接在浏览器打开网址或搜索页（比手动点地址栏快得多）
+{"do":"focus_window","title":"微信"} 把已经打开的窗口直接切到前台（找不到时改用 open_app）
 {"do":"pause","ms":300} 隔一会儿再做下一步
 {"do":"wait"} 等下一张图
 {"do":"task","name":"比较价格"} 起名字
 {"do":"take_note","text":"第一家 30 元"} 记一笔
+{{film}}
+{"do":"watch","x":0,"y":0,"to_x":1720,"to_y":960} 回看这一块刚过去的 20 秒
+{{/film}}
 几个完整的例子：
 - 在浏览器里搜东西，等结果出来：{"steps":[{"do":"hotkey","keys":"ctrl+l"},{"do":"type_text","text":"明天天气"},{"do":"hotkey","keys":"enter"},{"do":"wait"}]}
-- 按住 Ctrl 选两个文件：{"steps":[{"do":"hold","keys":"ctrl"},{"do":"click","x":310,"y":240},{"do":"click","x":310,"y":272},{"do":"release"}]}
-- 在记事本里另起一行写字：{"steps":[{"do":"click","x":640,"y":420},{"do":"hotkey","keys":"ctrl+end"},{"do":"hotkey","keys":"enter"},{"do":"type_text","text":"买牛奶"}]}
+- 按住 Ctrl 选两个文件：{"steps":[{"do":"hold","keys":"ctrl"},{"do":"click","target":"列表里的报告.docx","small":false,"x":310,"y":240},{"do":"click","target":"它下面一行的预算.xlsx","small":false,"x":310,"y":272},{"do":"release"}]}
+- 在记事本里另起一行写字：{"steps":[{"do":"click","target":"记事本里写字的地方","small":false,"x":640,"y":420},{"do":"hotkey","keys":"ctrl+end"},{"do":"hotkey","keys":"enter"},{"do":"type_text","text":"买牛奶"}]}
 程序读不懂的步骤，会连同正确的写法一起退给你：它前面的已经做了，后面的还没做，从那里接着写。
 
 # 动手
@@ -87,6 +93,9 @@ act 的 steps 是一串步骤，每一步以 "do" 开头。所有的写法都在
 
 # 看清楚
 - 截图是整块屏幕缩小以后的样子，认路和点大的东西够用。字太小读不出来，或者标签页、工具栏、小格子挤在一起分不准，用 look_closer 放大那一块：给出左上角和右下角，下一次它会和新截图一起来，比整张清楚得多；块越小，放得越大。看得清的直接点。
+{{second_look}}
+- 要点的只是小图标、小叉、小按钮，不用先 look_closer：直接 click，把 small 写 true，target 写清楚要点的东西，程序会自动放大瞄准再点。
+{{/second_look}}
 - 点过以后没看到屏幕有变化，可能会多给你一张那个地方的放大图，红圈正中间就是你点的那一点。点中了没有、起作用了没有，你看图来定；也可能点中了，只是没有什么可变的。
 - 放大的图只用来看。坐标总是按最后那张整屏的截图算，它的大小写在图的前面。
 - 还是拿不准，就说拿不准，或者请用户念一下，不要把猜的当成看到的。

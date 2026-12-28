@@ -53,6 +53,10 @@ pub enum Action {
     Hotkey { keys: String },
     /// win, name, enter as one step; the executor checks the screen in between.
     OpenApp { name: String },
+    /// Open an http(s) URL directly in the default browser in one step.
+    OpenUrl { url: String },
+    /// Bring an already-open window matching title or exe name directly to the foreground.
+    FocusWindow { title: String },
     /// Between two steps of one answer: the next one comes this long after the one before.
     Pause { ms: u64 },
     Wait { on: WaitFor },
@@ -63,6 +67,8 @@ pub enum Action {
     LookBack { pages: Vec<i32> },
     /// See the screen sharply once; or only the part between two corners, as large as it can be shown.
     LookCloser { part: Option<[i32; 4]> },
+    /// With the next screenshot, see how the part between two corners has looked meanwhile.
+    Watch { part: [i32; 4] },
     /// What the user reads at the top of the screen while this task goes on; None: nothing in particular.
     Task { name: Option<String> },
     /// Written down for later, when old screenshots are gone.
@@ -100,14 +106,16 @@ pub fn ends_the_answer(name: &str) -> bool {
 
 /// Neither done to the computer nor drawn on the screen: they may stand anywhere in an answer.
 pub fn aside(name: &str) -> bool {
-    ["task", "take_note"].contains(&name)
+    ["task", "take_note", WATCH].contains(&name)
 }
 
 /// The function that takes a list of steps. Asked for one function call for each step, the model gives one step an answer, however much it is told
 /// that it could give more; asked for a list, it writes them all down.
 pub const ACT: &str = "act";
-const STEPS: [&str; 15] =
-    ["click", "double_click", "right_click", "move", "drag", "hold", "release", "scroll", "type_text", "hotkey", "open_app", "pause", "wait", "task", "take_note"];
+/// Only offered if `[model] film = true`.
+pub const WATCH: &str = "watch";
+const STEPS: [&str; 18] =
+    ["click", "double_click", "right_click", "move", "drag", "hold", "release", "scroll", "type_text", "hotkey", "open_app", "open_url", "focus_window", "pause", "wait", "task", "take_note", WATCH];
 
 /// One of the steps `act` takes.
 pub fn is_step(name: &str) -> bool {
@@ -115,10 +123,10 @@ pub fn is_step(name: &str) -> bool {
 }
 
 /// How each step is written, for a model that has written one that cannot be read.
-const WRITTEN: [&str; 15] = [
-    r#"{"do":"click","x":700,"y":80}"#,
-    r#"{"do":"double_click","x":60,"y":120}"#,
-    r#"{"do":"right_click","x":700,"y":80}"#,
+const WRITTEN: [&str; 18] = [
+    r#"{"do":"click","target":"右上角的关闭小叉","small":true,"x":700,"y":80}"#,
+    r#"{"do":"double_click","target":"桌面上的回收站图标","small":false,"x":60,"y":120}"#,
+    r#"{"do":"right_click","target":"文件列表里的报告.docx","small":false,"x":700,"y":80}"#,
     r#"{"do":"move","x":700,"y":80}"#,
     r#"{"do":"drag","x":200,"y":300,"to_x":600,"to_y":300}"#,
     r#"{"do":"hold","keys":"ctrl"}"#,
@@ -127,10 +135,13 @@ const WRITTEN: [&str; 15] = [
     r#"{"do":"type_text","text":"你好"}"#,
     r#"{"do":"hotkey","keys":"ctrl+l"}"#,
     r#"{"do":"open_app","name":"记事本"}"#,
+    r#"{"do":"open_url","url":"https://www.bilibili.com"}"#,
+    r#"{"do":"focus_window","title":"微信"}"#,
     r#"{"do":"pause","ms":300}"#,
     r#"{"do":"wait"}"#,
     r#"{"do":"task","name":"比较价格"}"#,
     r#"{"do":"take_note","text":"第一家 30 元"}"#,
+    r#"{"do":"watch","x":600,"y":80,"to_x":900,"to_y":200}"#,
 ];
 
 /// What to tell the model about a step the program could not read: `name` is what it called it. `tools`: the functions it was offered.
@@ -177,6 +188,8 @@ impl Action {
             "type_text" => Self::Type { text: s("text")? },
             "hotkey" => Self::Hotkey { keys: s("keys")? },
             "open_app" => Self::OpenApp { name: s("name")? },
+            "open_url" => Self::OpenUrl { url: s("url")? },
+            "focus_window" => Self::FocusWindow { title: s("title")? },
             "pause" => Self::Pause { ms: (n("ms")?.max(0) as u64).min(LONGEST_PAUSE) },
             // as the last step of a list it is always the next picture that is awaited
             "wait" if f.contains_key("do") => Self::Wait { on: WaitFor::Screen },
@@ -193,6 +206,7 @@ impl Action {
                 let part = corners.iter().all(Option::is_some).then(|| corners.map(|v| v.unwrap_or_default()));
                 Self::LookCloser { part: if corners.iter().any(Option::is_some) { Some(part?) } else { None } }
             }
+            WATCH => Self::Watch { part: [n("x")?, n("y")?, n("to_x")?, n("to_y")?] },
             "task" => Self::Task { name: maybe("name")? },
             "take_note" => Self::TakeNote { text: s("text")? },
             "reply" => {
@@ -257,7 +271,7 @@ impl Action {
     /// Done with mouse or keyboard, or time that has to go by before the next step or the next picture.
     pub fn by_hand(&self) -> bool {
         self.point().is_some()
-            || matches!(self, Self::Type { .. } | Self::Hotkey { .. } | Self::OpenApp { .. } | Self::Pause { .. } | Self::Wait { on: WaitFor::Screen } | Self::Hold { .. } | Self::Release)
+            || matches!(self, Self::Type { .. } | Self::Hotkey { .. } | Self::OpenApp { .. } | Self::OpenUrl { .. } | Self::FocusWindow { .. } | Self::Pause { .. } | Self::Wait { on: WaitFor::Screen } | Self::Hold { .. } | Self::Release)
     }
 
     /// Where the pointer has to go first.
@@ -325,6 +339,8 @@ impl Action {
             Self::Type { text } => format!("输入“{text}”"),
             Self::Hotkey { keys } => format!("按 {keys}"),
             Self::OpenApp { name } => format!("打开程序“{name}”"),
+            Self::OpenUrl { url } => format!("打开网页“{url}”"),
+            Self::FocusWindow { title } => format!("切换窗口“{title}”"),
             Self::Pause { ms } => format!("暂停 {} 秒", *ms as f64 / 1000.0),
             Self::Wait { on: WaitFor::Screen } => "等画面停稳".into(),
             Self::Wait { .. } => "等待".into(),
@@ -333,6 +349,7 @@ impl Action {
             Self::LookBack { .. } => "查看之前的画面".into(),
             Self::LookCloser { part: None } => "请求清晰截图".into(),
             Self::LookCloser { .. } => "放大局部".into(),
+            Self::Watch { .. } => "回看这一块".into(),
             Self::Task { name } => name.as_ref().map_or("隐藏任务名".into(), |n| format!("任务“{n}”")),
             Self::TakeNote { text } => format!("记下：{text}"),
             Self::Reply { text, .. } => format!("回复：{text}"),
@@ -366,6 +383,8 @@ impl Action {
             Self::Type { text } => format!("type_text({text:?})"),
             Self::Hotkey { keys } => format!("hotkey({keys})"),
             Self::OpenApp { name } => format!("open_app({name:?})"),
+            Self::OpenUrl { url } => format!("open_url({url:?})"),
+            Self::FocusWindow { title } => format!("focus_window({title:?})"),
             Self::Pause { ms } => format!("pause({ms})"),
             Self::Wait { on } => format!("wait({on:?})"),
             Self::AskConfirm { what } => format!("ask_confirm({what:?})"),
@@ -373,6 +392,7 @@ impl Action {
             Self::LookBack { pages } => format!("look_back({})", pages.iter().map(i32::to_string).collect::<Vec<_>>().join(", ")),
             Self::LookCloser { part: None } => "look_closer".into(),
             Self::LookCloser { part: Some([x, y, a, b]) } => format!("look_closer({x}, {y} to {a}, {b})"),
+            Self::Watch { part: [x, y, a, b] } => format!("watch({x}, {y} to {a}, {b})"),
             Self::Task { name } => name.as_ref().map_or("task(null)".into(), |n| format!("task({n:?})")),
             Self::TakeNote { text } => format!("take_note({text:?})"),
             Self::Reply { text, finished, .. } => format!("reply({text:?}, finished={finished})"),
@@ -511,13 +531,20 @@ pub fn tools(p: &Prompts, case: Case) -> Value {
         json!({"type": "function", "name": name, "description": p.tool(name), "strict": true,
             "parameters": {"type": "object", "properties": props, "required": required, "additionalProperties": false}})
     };
-    let steps: Vec<Value> = STEPS.iter().map(|&name| {
+    let steps: Vec<Value> = STEPS.iter().filter(|&&name| name != WATCH || case.film).map(|&name| {
         let fields = match name {
+            "click" | "double_click" | "right_click" if case.twice => json!({
+                "target": {"type": "string", "description": "简短说出要点的东西"},
+                "small": {"type": "boolean", "description": "很小的图标或窄按钮写 true，普通大区域写 false"},
+                "x": int, "y": int
+            }),
             "scroll" => json!({"x": int, "y": int, "direction": {"type": "string", "enum": ["up", "down"]}, "notches": int}),
-            "drag" => json!({"x": int, "y": int, "to_x": int, "to_y": int}),
+            "drag" | WATCH => json!({"x": int, "y": int, "to_x": int, "to_y": int}),
             "type_text" | "take_note" => json!({"text": string}),
             "hotkey" | "hold" => json!({"keys": string}),
             "open_app" => json!({"name": string}),
+            "open_url" => json!({"url": string}),
+            "focus_window" => json!({"title": string}),
             "task" => json!({"name": {"type": ["string", "null"]}}),
             "pause" => json!({"ms": int}),
             "release" | "wait" => json!({}),
@@ -531,9 +558,17 @@ pub fn tools(p: &Prompts, case: Case) -> Value {
         let about = p.tool(if name == "wait" { "act_wait" } else { name });
         json!({"type": "object", "description": about, "properties": props, "required": required, "additionalProperties": false})
     }).collect();
-    let mut all = vec![f(ACT, json!({"steps": {"type": "array", "items": {"anyOf": steps}}}))];
+    let mut act = f(ACT, json!({"steps": {"type": "array", "items": {"anyOf": steps}}}));
+    if case.film {
+        act["description"] = json!(format!("{}{}", p.tool(ACT), p.tool("act_film")));
+    }
+    let mut all = vec![act];
     if case.parts {
-        all.push(f("look_closer", json!({"x": int, "y": int, "to_x": int, "to_y": int})));
+        let mut look = f("look_closer", json!({"x": int, "y": int, "to_x": int, "to_y": int}));
+        if case.twice {
+            look["description"] = json!(format!("{}{}", p.tool("look_closer"), p.tool("look_closer_second_look")));
+        }
+        all.push(look);
     } else if case.small {
         all.push(f("look_closer", json!({})));
     }
@@ -602,6 +637,20 @@ pub fn quick_tools(p: &Prompts, marks: bool, past: bool) -> Value {
     }
     all.push(f("wait", json!({"for": {"type": "string", "enum": ["user"]}})));
     json!(all)
+}
+
+/// The two functions used during an automatic magnified second look at a small click target.
+pub fn second_look_tools(p: &Prompts) -> Value {
+    let f = |name: &str, desc: &str, props: Value| {
+        let required: Vec<_> = props.as_object().unwrap().keys().cloned().collect();
+        json!({"type": "function", "name": name, "description": desc, "strict": true,
+            "parameters": {"type": "object", "properties": props, "required": required, "additionalProperties": false}})
+    };
+    let num = json!({"type": "number"});
+    json!([
+        f("point", p.tool("second_point"), json!({"x": num, "y": num})),
+        f("not_here", p.tool("second_not_here"), json!({})),
+    ])
 }
 
 #[cfg(test)]
@@ -743,7 +792,7 @@ mod tests {
     #[test]
     fn tool_schemas_are_strict() {
         let p = &Prompts::default();
-        let case = |on: bool| Case { screens: on, small: on, parts: false, ask_first: on, elevated: false, whole: false };
+        let case = |on: bool| Case { screens: on, small: on, parts: false, ask_first: on, elevated: false, whole: false, film: on, twice: false };
         let names = |on| tools(p, case(on)).as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         assert!(!names(false).contains(&"switch_display".into()), "nothing to switch with one display");
         assert!(!names(false).contains(&"ask_confirm".into()), "switched off by the user");
@@ -776,6 +825,9 @@ mod tests {
         let kinds = all[0]["parameters"]["properties"]["steps"]["items"]["anyOf"].as_array().unwrap();
         assert_eq!(kinds.iter().map(|k| k["properties"]["do"]["enum"][0].as_str().unwrap()).collect::<Vec<_>>(), STEPS);
         assert_eq!(kinds[0]["required"], json!(["do", "x", "y"]), "nothing that the executor would not need");
+        let twice_tools = tools(p, Case { twice: true, ..case(true) });
+        assert_eq!(twice_tools[0]["parameters"]["properties"]["steps"]["items"]["anyOf"][0]["required"], json!(["do", "target", "small", "x", "y"]));
+        assert!(second_look_tools(p).as_array().unwrap().iter().all(|t| t["strict"] == true && !t["description"].as_str().unwrap().is_empty()));
         let both: Vec<_> = names(true).into_iter().filter(|n| STEPS.contains(&n.as_str())).collect();
         assert_eq!(both, ["wait"], "one way to say it, but waiting comes after some steps or by itself, and then also for the user");
         // the part that takes longest comes last

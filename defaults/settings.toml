@@ -5,6 +5,7 @@
 provider = "openai"                # openai | deepseek | the name of a custom [provider.<name>]
 session = true                     # keep one conversation going; false: every request is self-contained
 quick = true                       # open apps through a text-only request, about 0.5 s faster
+film = true                        # the model may ask what came and went on screen during the last 20 s; kept in memory only
 max_parallel = 3                   # concurrent requests while the user is speaking
 hedge_ms = 2500                    # send a second request when one shows no activity for this long
 
@@ -23,15 +24,17 @@ transcribe = "openai"              # speech to text for push to talk: openai | d
 
 [provider.deepseek]
 model = "deepseek-flash"           # needs image input
-effort = "low"                     # none | low | high | max. Text-only requests always use none
+effort = "none"                    # none | low | high | max. Text-only requests always use none
 think = "high"                     # only with live
 small_height = 0                   # 0: the largest size DeepSeek does not scale down (1722x966 for 16:9)
 show_press = true                  # after a click without visible change, attach an enlarged crop of that spot
+second_look = true                 # before clicking something small, look at an enlarged crop of that spot first
+plain_after_ms = 4000              # no action after this long while thinking: race a fast no-thinking backup (0: off)
 halves = false                     # attach enlarged left and right halves to every request
-keep_tokens = 18000                # the whole conversation is sent every time, so keep it short
+keep_tokens = 36000                # the whole conversation is sent every time, so keep it balanced
 url = "https://api.deepseek.com"
 key_env = "DEEPSEEK_API_KEY"
-live = ""                          # "gpt-live-1.2" works here too and needs an OpenAI key
+live = ""                          # "local" (CPU Sherpa-ONNX streaming ASR, 0 VRAM, $0) | "gpt-live-1.2" | "" (push to talk)
 transcribe = "deepseek"
 
 # Custom provider: any name, unset keys come from `api`. Its prompts are created in prompts/<name>/.
@@ -48,6 +51,25 @@ gate = 0.6                         # speech counts as addressed to the assistant
 act_gate = 0.3                     # send the words with a screenshot at once when "a step can be done now" is at least this probable (0-1)
 ask_every_ms = 1000                # and whatever that probability is, at least this often while new words come in; 0: never, otherwise 500-60000
 pause_ms = 700                     # and after this long without a new word, 200-10000; once more 800 ms later
+
+[local_voice]                      # used when live = "local" (CPU-only Sherpa-ONNX streaming Zipformer + Silero VAD, 0 VRAM)
+dll_dir = "sherpa"                 # folder containing sherpa-onnx-c-api.dll and onnxruntime.dll, relative to this file
+model_dir = "models/zipformer"     # folder containing streaming encoder/decoder/joiner .onnx and tokens.txt
+vad_model = "models/silero_vad.onnx" # Silero VAD onnx model; "": fall back to energy VAD
+denoise_model = "models/gtcrn_simple.onnx" # optional GTCRN streaming denoiser; "": off
+speaker_model = "models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
+speaker_profile = "voiceprint.dat" # created only by local voice enrollment (sayhand voice)
+preferences_file = "voice-settings.json" # desktop mode, per-microphone tuning and HUD preferences
+speaker_threshold = 0.50           # speaker similarity after enrollment, higher is stricter
+threads = 2                        # CPU threads for local ASR (1-4 recommended)
+low_priority = true                # lower ASR thread priority so games and AI video stay smooth
+vad_threshold = 0.5                # Silero VAD speech probability threshold (0.05-0.95)
+min_silence_s = 0.45               # silence duration to finish an utterance (seconds)
+endpoint_pause_s = 0.8             # streaming endpoint pause after trailing silence (seconds)
+hotwords_file = ""                 # optional UTF-8 hotwords file (one phrase per line), relative to this file
+hotwords_score = 1.5               # hotword boost weight (0.0-10.0)
+wake_words = []                    # []: always-on (Skydive style); e.g. ["小手", "助手"] enables wake-word mode
+wake_window_s = 15                 # seconds to stay awake for follow-up commands after a wake word
 
 [transcribe.openai]
 model = "gpt-transcribe"
@@ -66,6 +88,11 @@ patience_ms = 2000                 # give up on a click after waiting this long 
 
 [screen]
 stop_button = true                 # task name and stop button at the top of the screen
+hud_always = false                 # keep the Skydive floating HUD visible throughout an active session (auto-enabled in sayhand-app)
+hud_skin = "wave"                  # floating HUD skin: aurora | wave
+allow_recording = false            # true: disable WDA_EXCLUDEFROMCAPTURE so NVIDIA App / ShadowPlay can record desktop
+uia_hints = false                  # attach foreground Windows UI Automation control coordinates alongside screenshots
+privacy_mask = []                  # window titles or exe names to black out locally before sending screenshots
 jpeg_quality = 85                  # 1-100
 fps = 30                           # local capture rate, 1-60
 quiet_ms = 150                     # the screen counts as settled after this long without change
@@ -74,6 +101,8 @@ max_settle_ms = 1500               # take the screenshot after this long even if
 
 [session]
 ask_first = true                   # confirm irreversible steps (send, delete, pay)
+shortcuts_file = ""                # optional local app/URL shortcuts file (e.g. "shortcuts.toml") for 0ms direct launch
+memory_file = ""                   # optional personal preferences / desktop notes file (e.g. "memory.md")
 check_steps = 40                   # tell the model how long it has worked every n actions without user input; 0: never
 task_clear_s = 45                  # drop unnamed tasks after this many idle seconds
 wait_screen_s = 600                # look again after waiting this long for the screen to change
@@ -82,10 +111,14 @@ away_s = 1800                      # disconnect after this many seconds without 
 [hotkeys]
 toggle  = "ctrl+alt+shift+f9"      # start / stop the session
 confirm = "ctrl+alt+shift+enter"   # confirm an irreversible step
+mute    = "ctrl+alt+shift+m"       # mute / unmute microphone in always-on mode; "": disabled
+type_in = ""                       # open silent floating text input box; "": disabled
 talk    = "f8"                     # push to talk, used without live. One key that types nothing, no modifiers
 
 [audio]
 microphone = ""                    # part of the device name; "": Windows default
+sound_effects = false              # subtle non-blocking audio chimes for wake/fast/done/confirm
+tts_reply = false                  # speak short AI replies aloud via local Windows SAPI TTS (0 VRAM)
 
 [budget]
 daily_usd = 0.0                    # stop at this estimated cost per day; 0: no limit

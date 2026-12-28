@@ -3,6 +3,7 @@ use crate::action::Action;
 use crate::keys::{ALT, CTRL, SHIFT, WIN, extended};
 use crate::sim::Sim;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, POINT};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
@@ -53,6 +54,14 @@ pub trait InputSink: Send {
     fn finished(&mut self, _a: &Action) {}
     /// The start menu or its search is open and has the keyboard.
     fn start_menu_open(&self) -> bool {
+        false
+    }
+    /// True when seamless Win32 clipboard paste (`Ctrl+V`) is supported for non-ASCII / long text.
+    fn supports_clipboard(&self) -> bool {
+        false
+    }
+    /// Launch an installed app directly without opening the Windows Start Menu search box.
+    fn launch_app(&mut self, _name: &str) -> bool {
         false
     }
 }
@@ -257,6 +266,14 @@ impl InputSink for RealInput {
         real_start_menu_open()
     }
 
+    fn supports_clipboard(&self) -> bool {
+        true
+    }
+
+    fn launch_app(&mut self, name: &str) -> bool {
+        crate::direct_tools::launch_installed_app(name)
+    }
+
     fn buttons_held(&self) -> bool {
         let all = [(Button::Left, VK_LBUTTON), (Button::Right, VK_RBUTTON), (Button::Middle, VK_MBUTTON)];
         all.iter().any(|(b, k)| !self.buttons.contains(b) && unsafe { GetAsyncKeyState(k.0 as i32) } < 0)
@@ -320,6 +337,81 @@ impl InputSink for DryInput {
         if let Some(s) = &self.sim {
             s.apply(a);
         }
+    }
+}
+
+/// Switches live between real input execution and dry-run recording with zero restart.
+pub struct ToggleableInput {
+    real: RealInput,
+    dry: DryInput,
+    execute: Arc<AtomicBool>,
+}
+
+impl ToggleableInput {
+    pub fn new(execute: Arc<AtomicBool>) -> Self {
+        Self { real: RealInput::default(), dry: DryInput { sim: None }, execute }
+    }
+
+    fn live(&self) -> bool {
+        self.execute.load(Ordering::Relaxed)
+    }
+}
+
+impl InputSink for ToggleableInput {
+    fn cursor(&self) -> (i32, i32) {
+        self.real.cursor()
+    }
+    fn move_to(&mut self, x: i32, y: i32) -> bool {
+        if self.live() { self.real.move_to(x, y) } else { self.dry.move_to(x, y) }
+    }
+    fn button(&mut self, b: Button, down: bool) -> bool {
+        if self.live() {
+            self.real.button(b, down)
+        } else {
+            self.real.release_but(&[], None);
+            self.dry.button(b, down)
+        }
+    }
+    fn key(&mut self, vk: u16, down: bool) -> bool {
+        if self.live() {
+            self.real.key(vk, down)
+        } else {
+            self.real.release_but(&[], None);
+            self.dry.key(vk, down)
+        }
+    }
+    fn unicode(&mut self, unit: u16) -> bool {
+        if self.live() { self.real.unicode(unit) } else { self.dry.unicode(unit) }
+    }
+    fn wheel(&mut self, delta: i32) -> bool {
+        if self.live() { self.real.wheel(delta) } else { self.dry.wheel(delta) }
+    }
+    fn foreground(&self) -> u64 {
+        self.real.foreground()
+    }
+    fn release_but(&mut self, keys: &[u16], button: Option<Button>) {
+        self.real.release_but(keys, button);
+    }
+    fn out_of_reach(&self) -> bool {
+        if self.live() { self.real.out_of_reach() } else { false }
+    }
+    fn out_of_reach_at(&self, x: i32, y: i32) -> bool {
+        if self.live() { self.real.out_of_reach_at(x, y) } else { false }
+    }
+    fn modifiers_held(&self) -> bool {
+        if self.live() { self.real.modifiers_held() } else { false }
+    }
+    fn buttons_held(&self) -> bool {
+        if self.live() { self.real.buttons_held() } else { false }
+    }
+    fn start_menu_open(&self) -> bool {
+        self.real.start_menu_open()
+    }
+    fn supports_clipboard(&self) -> bool {
+        self.live()
+    }
+    fn launch_app(&mut self, name: &str) -> bool {
+        if self.live() { self.real.launch_app(name) } else { false }
     }
 }
 

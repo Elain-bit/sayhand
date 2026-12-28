@@ -11,7 +11,7 @@ use crate::overlay::{Tip, way_in};
 use futures_util::FutureExt;
 use std::cell::Cell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -75,6 +75,8 @@ const BROKEN_OFF: Why = ("everything held was let go, because what was being don
 const BUTTON_DOWN: Why = ("a mouse button is held down already; release first", "鼠标键已处于按下状态");
 const KEYS_DOWN: Why = ("keys are still held down, so this would not be typed as text; release first", "仍有按键处于按下状态");
 const BAD_KEY: Why = ("unknown key name in this combination", "未知按键");
+const BAD_URL: Why = ("open_url only accepts http:// or https:// URLs", "仅支持 http/https 网址");
+const NO_WINDOW: Why = ("no matching open window was found; try open_app instead", "未找到匹配的已打开窗口");
 
 /// For a step that follows another one of the same answer: the first may just have brought its window to the front, which is no reason to
 /// leave out the second.
@@ -217,6 +219,8 @@ pub struct Executor {
     pub aimed: Option<Aimed>,
     /// Record-only on the real screen: nothing will react, so missing reactions are not failures.
     pub practice: bool,
+    /// Optional live execute switch (when Some, overrides `practice` dynamically with zero restart).
+    pub live_execute: Option<Arc<AtomicBool>>,
     /// When the newest event that can change the screen was sent.
     pub last_press: Instant,
     pub hurried: bool,
@@ -271,6 +275,10 @@ fn nap(ms: u64) {
 }
 
 impl Executor {
+    fn is_practice(&self) -> bool {
+        self.live_execute.as_ref().map_or(self.practice, |e| !e.load(Ordering::Relaxed))
+    }
+
     pub fn run(mut self, rx: Receiver<Job>, on: impl Fn(Outcome)) {
         loop {
             let job = if self.grip.holds() {
@@ -367,7 +375,7 @@ impl Executor {
 
     /// What has to be done all the time while something is held.
     fn tend(&mut self) -> Result<(), Kind> {
-        if self.grip.button.is_some() && !self.practice {
+        if self.grip.button.is_some() && !self.is_practice() {
             self.lease.extend(LONG_LOAN);
             let far = |h: Point| (h.0 - self.grip.home.0).abs().max((h.1 - self.grip.home.1).abs()) > TUG;
             if self.lease.home().is_some_and(far) {
@@ -442,7 +450,7 @@ impl Executor {
             let s = t * t * (3.0 - 2.0 * t);
             let p = if i == n { to } else { ((from.0 as f64 + dx * s).round() as i32, (from.1 as f64 + dy * s).round() as i32) };
             self.tip.at(p.0, p.1);
-            if !self.practice {
+            if !self.is_practice() {
                 self.last_press = Instant::now();
                 Self::sent(self.body.move_to(p.0, p.1))?;
             }
@@ -483,7 +491,7 @@ impl Executor {
         }
         self.wait_for_mouse(gen_)?;
         self.tip.at(at.0, at.1);
-        if !self.practice {
+        if !self.is_practice() {
             self.lease.begin(|| self.body.cursor(), LONG_LOAN);
             Self::sent(self.body.move_to(at.0, at.1))?;
         }
@@ -496,7 +504,7 @@ impl Executor {
         self.allowed(&new)?;
         for k in new {
             // before the key goes down, so that nothing of the user's gets in between
-            self.lease.hold_keys(!self.practice);
+            self.lease.hold_keys(!self.is_practice());
             self.last_press = Instant::now();
             if !self.body.key(k, true) {
                 self.let_go();
@@ -579,7 +587,7 @@ impl Executor {
     /// The user's mouse has to rest before it can be borrowed.
     fn wait_for_mouse(&mut self, gen_: u64) -> Result<(), Kind> {
         let t0 = Instant::now();
-        while !self.practice && (self.body.buttons_held() || self.lease.in_use(self.still)) {
+        while !self.is_practice() && (self.body.buttons_held() || self.lease.in_use(self.still)) {
             if t0.elapsed() > self.patience {
                 return Err(Kind::Stale(MOUSE_BUSY));
             }
@@ -595,7 +603,7 @@ impl Executor {
         // the last look at the target, just before anything there can react to the pointer
         self.check(basis, Some(to))?;
         self.live(gen_)?;
-        if self.practice {
+        if self.is_practice() {
             return f(self);
         }
         self.lease.begin(|| self.body.cursor(), LOAN);
@@ -648,12 +656,61 @@ impl Executor {
                 self.rest(gen_, from, Settle::patient(self.settle.quiet))?;
                 Ok(before.zip(self.store.latest()).is_some_and(|(b, now)| self.store.differs(&b, &now, from)))
             }
+            Action::OpenUrl { url } => {
+                started.get_or_insert_with(Instant::now);
+                self.last_press = Instant::now();
+                if !crate::direct_tools::is_safe_http_url(url) {
+                    return Err(Kind::Failed(BAD_URL));
+                }
+                let before = self.store.latest();
+                if !self.is_practice() && !crate::direct_tools::open_url(url) {
+                    return Err(Kind::Failed(REFUSED));
+                }
+                let s = Settle { first: self.settle.first.max(Duration::from_millis(900)), ..self.settle };
+                self.store.settle(self.last_press, s, || self.generation.load(Ordering::Relaxed) != gen_);
+                Ok(before.zip(self.store.latest()).is_some_and(|(b, now)| self.store.differs(&b, &now, self.last_press)))
+            }
+            Action::FocusWindow { title } => {
+                started.get_or_insert_with(Instant::now);
+                self.last_press = Instant::now();
+                let before = self.store.latest();
+                if !self.is_practice() && !crate::direct_tools::focus_window(title) {
+                    return Err(Kind::Failed(NO_WINDOW));
+                }
+                let s = Settle { first: self.settle.first.min(Duration::from_millis(350)), quiet: self.settle.quiet, max: self.settle.max.min(Duration::from_millis(800)) };
+                self.store.settle(self.last_press, s, || self.generation.load(Ordering::Relaxed) != gen_);
+                Ok(before.zip(self.store.latest()).is_some_and(|(b, now)| self.store.differs(&b, &now, self.last_press)))
+            }
             Action::OpenApp { name } => {
                 let front = self.body.foreground();
+                let clean = one_line(name);
+                // Prefer direct native launch (built-in / Start Menu .lnk / existing window) over the slow Win Start Menu search.
+                if !self.is_practice() && self.body.launch_app(&clean) {
+                    started.get_or_insert_with(Instant::now);
+                    self.last_press = Instant::now();
+                    let before = self.store.latest();
+                    let s = Settle { first: self.settle.first.max(Duration::from_millis(900)), ..self.settle };
+                    self.store.settle(self.last_press, s, || self.generation.load(Ordering::Relaxed) != gen_);
+                    if !matches!(self.next.get(), 0 | Next::POINTER | Next::WAIT) {
+                        let t0 = Instant::now();
+                        while self.body.foreground() == front {
+                            if t0.elapsed() > APPEARS {
+                                break;
+                            }
+                            self.live(gen_)?;
+                            nap(20);
+                        }
+                        self.store.settle(self.last_press, self.settle, || self.generation.load(Ordering::Relaxed) != gen_);
+                    }
+                    let changed = before.zip(self.store.latest()).is_some_and(|(b, now)| self.store.differs(&b, &now, self.last_press))
+                        || self.body.foreground() != front;
+                    return Ok(changed);
+                }
+                // Fallback: Windows Start Menu search for UWP/Store apps without a .lnk shortcut.
                 // win would close a start menu that is still open, for example after a correction; its search text is replaced instead
                 if self.body.start_menu_open() {
                     self.single(gen_, &key("ctrl+a"), Some(basis), started)?;
-                } else if !self.single(gen_, &key("win"), Some(basis), started)? && !self.practice {
+                } else if !self.single(gen_, &key("win"), Some(basis), started)? && !self.is_practice() {
                     return Err(Kind::Failed(NO_START));
                 }
                 self.live(gen_)?;
@@ -661,16 +718,16 @@ impl Executor {
                 let normal = self.settle;
                 self.settle.quiet = normal.quiet.max(Duration::from_millis(200));
                 self.search = true;
-                let typed = self.single(gen_, &Action::Type { text: one_line(name) }, None, started);
+                let typed = self.single(gen_, &Action::Type { text: clean }, None, started);
                 (self.settle, self.search) = (normal, false);
                 let typed = typed?;
                 self.live(gen_)?;
-                if !typed && !self.practice {
+                if !typed && !self.is_practice() {
                     return Err(Kind::Failed(NO_NAME));
                 }
                 let changed = self.enter_and_wait(gen_, started)?;
                 // the start menu is gone long before a slow program is there; until then the keys would go to the window from before
-                if !matches!(self.next.get(), 0 | Next::POINTER | Next::WAIT) && !self.practice {
+                if !matches!(self.next.get(), 0 | Next::POINTER | Next::WAIT) && !self.is_practice() {
                     let t0 = Instant::now();
                     while self.body.start_menu_open() || self.body.foreground() == front {
                         if t0.elapsed() > APPEARS {
@@ -732,7 +789,7 @@ impl Executor {
         let near = a.point().map(|(x, y)| Rect::around(x, y, 120, 80));
         let small = self.store.changed_samples(&b, &now, self.last_press, near) >= SMALL_CHANGE;
         // what was meant for the start menu or the run box must not end up in the window that is still in front
-        if opens && !moved && !small && !self.practice && self.generation.load(Ordering::Relaxed) == gen_ {
+        if opens && !moved && !small && !self.is_practice() && self.generation.load(Ordering::Relaxed) == gen_ {
             return Err(Kind::Failed(NOTHING_OPENED));
         }
         Ok(small)
@@ -877,6 +934,15 @@ impl Executor {
     }
 
     fn type_text(&mut self, gen_: u64, text: &str) -> Result<(), Kind> {
+        // Seamless Win32 clipboard paste for Chinese, long, or multi-line text: instant and avoids IME garbling.
+        if !self.is_practice() && !self.search && self.body.supports_clipboard() && crate::direct_tools::should_paste(text) {
+            self.live(gen_).map_err(|_| Kind::Aborted { typed: 0 })?;
+            let pasted = crate::direct_tools::paste_text(text, || self.hotkey("ctrl+v", 15).is_ok());
+            if pasted {
+                self.last_press = Instant::now();
+                return Ok(());
+            }
+        }
         let units = text.chars().count().max(1) as u64;
         // the official one was seen to take 3 to 4 ms a letter
         let gap = match self.speed {
@@ -1027,6 +1093,7 @@ mod tests {
             reserved: vec![Combo::parse("ctrl+alt+shift+enter").unwrap()],
             aimed: None,
             practice,
+            live_execute: None,
             last_press: Instant::now(),
             hurried: false,
             rested: false,
@@ -1212,9 +1279,15 @@ mod tests {
             r.patch_after_input(Rect { x0: 100, y0: 100, x1: 500, y1: 500 });
             let (s, store) = (r.s.clone(), r.store.clone());
             std::thread::spawn(move || {
-                nap(60);
+                // Search results follow the typed 'n'. A fixed 60 ms after
+                // test startup can be too late for the simulated 30 ms wait.
+                let start = Instant::now();
+                while !s.events.lock().unwrap().iter().any(|e| e == "u6e") {
+                    if start.elapsed() >= Duration::from_secs(1) { return; }
+                    nap(2);
+                }
                 store.push(flat(800, 600, 90));
-                nap(400);
+                std::thread::sleep(Duration::from_millis(460).saturating_sub(start.elapsed()));
                 if comes {
                     s.fg.store(5, Ordering::Relaxed);
                 }

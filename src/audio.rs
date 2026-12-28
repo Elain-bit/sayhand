@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
+use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eConsole};
+use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize};
 
 pub const RATE: u32 = 24000;
 pub const CHUNK: usize = RATE as usize * 40 / 1000;
@@ -21,7 +23,7 @@ pub enum Source {
 }
 
 /// Streaming windowed-sinc resampler for one channel.
-struct Resampler {
+pub(crate) struct Resampler {
     step: f64,
     cut: f64,
     pos: f64,
@@ -31,12 +33,12 @@ struct Resampler {
 const HALF: usize = 24;
 
 impl Resampler {
-    fn new(from: u32, to: u32) -> Self {
+    pub(crate) fn new(from: u32, to: u32) -> Self {
         let step = from as f64 / to as f64;
         Self { step, cut: (1.0 / step).min(1.0) * 0.95, pos: HALF as f64, hist: vec![0.0; HALF] }
     }
 
-    fn feed(&mut self, input: &[f32], out: &mut Vec<f32>) {
+    pub(crate) fn feed(&mut self, input: &[f32], out: &mut Vec<f32>) {
         self.hist.extend_from_slice(input);
         while (self.pos as usize) + HALF < self.hist.len() {
             let c = self.pos as usize;
@@ -166,8 +168,26 @@ enum Raw {
     Err(cpal::Error),
 }
 
+fn mic_error(error: cpal::Error) -> anyhow::Error {
+    use cpal::ErrorKind as Kind;
+    let detail = error.message().unwrap_or("");
+    if detail.contains("-2147417850") || detail.contains("80010106") {
+        return anyhow::anyhow!("Windows 音频线程初始化冲突。请刷新设备，选定具体麦克风后重试。");
+    }
+    if error.kind() == Kind::PermissionDenied || detail.contains("-2147024891") || detail.contains("80070005") {
+        return anyhow::anyhow!("Windows 拒绝了麦克风访问。请允许桌面应用使用麦克风。");
+    }
+    match error.kind() {
+        Kind::DeviceBusy => anyhow::anyhow!("麦克风正被其他应用占用，请稍后重试。"),
+        Kind::DeviceNotAvailable | Kind::DeviceChanged | Kind::StreamInvalidated => {
+            anyhow::anyhow!("输入设备已更改或断开，请刷新麦克风列表。")
+        }
+        _ => anyhow::Error::new(error).context("无法初始化麦克风"),
+    }
+}
+
 fn mic_info(dev: &cpal::Device) -> Result<(MicInfo, cpal::SupportedStreamConfig)> {
-    let cfg = dev.default_input_config().context("麦克风不可用，请检查 Windows 麦克风权限")?;
+    let cfg = dev.default_input_config().map_err(mic_error)?;
     let default = cpal::default_host().default_input_device().is_some_and(|d| matches!((d.id(), dev.id()), (Ok(a), Ok(b)) if a == b));
     let name = dev.description().map_or_else(|_| dev.to_string(), |d| d.name().to_string());
     Ok((MicInfo { name, default, rate: cfg.sample_rate(), channels: cfg.channels() as usize, format: cfg.sample_format().to_string() }, cfg))
@@ -182,11 +202,22 @@ pub fn mics() -> Vec<(cpal::Device, MicInfo)> {
 /// An empty name means the Windows default, which also follows later changes of that default.
 pub fn find_mic(want: &str) -> Result<(cpal::Device, MicInfo)> {
     if want.is_empty() {
-        let dev = cpal::default_host().default_input_device().context("未找到麦克风")?;
+        // The WASAPI default is a virtual interface. Its asynchronous activation
+        // can fail with RPC_E_CHANGED_MODE even when enumerated devices work.
+        // Only read its identity; activate the corresponding real endpoint.
+        let host = cpal::default_host();
+        let id = host.default_input_device().context("未找到 Windows 默认麦克风")?.id().map_err(mic_error)?;
+        let dev = host.device_by_id(&id).context("默认麦克风已断开，请刷新设备")?;
         let info = mic_info(&dev)?.0;
-        return Ok((dev, MicInfo { default: true, ..info }));
+        if !info.default {
+            bail!("Windows 默认麦克风已切换，请刷新设备后重试");
+        }
+        return Ok((dev, info));
     }
-    let all = mics();
+    let mut all = mics();
+    if let Some(i) = all.iter().position(|m| m.1.name == want) {
+        return Ok(all.swap_remove(i));
+    }
     let names = all.iter().map(|m| m.1.name.clone()).collect::<Vec<_>>().join("、");
     all.into_iter().find(|m| m.1.name.to_lowercase().contains(&want.to_lowercase())).with_context(|| format!("未找到名称包含“{want}”的麦克风，可用：{names}"))
 }
@@ -197,7 +228,7 @@ where
 {
     let tx2 = tx.clone();
     let data = move |d: &[T], _: &cpal::InputCallbackInfo| drop(tx.send(Raw::Data(d.iter().map(|&v| cpal::Sample::to_sample(v)).collect())));
-    Ok(dev.build_input_stream(cfg, data, move |e| drop(tx2.send(Raw::Err(e))), None)?)
+    dev.build_input_stream(cfg, data, move |e| drop(tx2.send(Raw::Err(e))), None).map_err(mic_error)
 }
 
 fn open(dev: &cpal::Device, tx: Sender<Raw>) -> Result<cpal::Stream> {
@@ -213,65 +244,129 @@ fn open(dev: &cpal::Device, tx: Sender<Raw>) -> Result<cpal::Stream> {
         F::U8 => build::<u8>(dev, c, tx),
         f => bail!("不支持的麦克风格式 {f}"),
     }?;
-    st.play()?;
+    st.play().map_err(mic_error)?;
     Ok(st)
 }
 
 /// A microphone that delivers nothing for this long is opened again.
 const DEAD: Duration = Duration::from_secs(2);
 
+// The endpoint and the audio client must live and die on this same thread.
+// Initialize COM before CPAL or a native library can pick a different mode.
+struct AudioApartment;
+
+impl AudioApartment {
+    fn enter() -> Result<Self> {
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() }.context("无法初始化 Windows 音频线程")?;
+        Ok(Self)
+    }
+}
+
+impl Drop for AudioApartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
+// A stream opened by ID cannot move to a new Windows default by itself.
+// Check only the default endpoint ID, never probe or open the other mics.
+struct DefaultWatch {
+    devices: IMMDeviceEnumerator,
+    id: String,
+}
+
+impl DefaultWatch {
+    fn new(device: &cpal::Device) -> Result<Self> {
+        let devices = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.context("无法监测默认麦克风")?;
+        let id = device.id().map_err(mic_error)?.id().to_owned();
+        Ok(Self { devices, id })
+    }
+
+    fn current(&self) -> bool {
+        unsafe {
+            let Ok(endpoint) = self.devices.GetDefaultAudioEndpoint(eCapture, eConsole) else { return false };
+            let Ok(id) = endpoint.GetId() else { return false };
+            let same = id.as_wide().iter().copied().eq(self.id.encode_utf16());
+            CoTaskMemFree(Some(id.0.cast()));
+            same
+        }
+    }
+}
+
 fn peak(v: &[i16]) -> f32 {
     v.iter().map(|x| x.unsigned_abs()).max().unwrap_or(0) as f32 / 32768.0
 }
 
 /// Runs until `stop`. Only a failure of the very first opening ends it; later ones are retried.
-fn mic_loop<S>(
-    mut open: impl FnMut(Sender<Raw>) -> Result<(S, MicInfo)>,
-    tx: &UnboundedSender<Vec<i16>>,
-    on: &impl Fn(AudioEv),
+fn mic_loop<S, T: From<Vec<i16>> + Send>(
+    mut open: impl FnMut(Sender<Raw>) -> Result<(S, MicInfo)> + Send,
+    current: impl Fn(&S) -> bool + Sync,
+    tx: &UnboundedSender<T>,
+    mut on: impl FnMut(AudioEv) + Send,
     stop: &AtomicBool,
     first: Sender<Result<()>>,
 ) {
     let (mut first, mut pause) = (Some(first), Duration::from_millis(100));
     while !stop.load(Ordering::Relaxed) {
-        let (raw_tx, raw) = channel();
-        let why = match open(raw_tx) {
-            Ok((_stream, info)) => {
+        // Reusing a WASAPI thread after the default input changes can leave
+        // COM in an incompatible apartment (RPC_E_CHANGED_MODE). Each stream
+        // owns a fresh thread, including discovery, activation and teardown.
+        let attempt = std::thread::scope(|scope| {
+            scope.spawn(|| -> Result<Option<String>> {
+                let (raw_tx, raw) = channel();
+                let (stream, info) = open(raw_tx)?;
                 let mut chunker = Chunker::new(info.rate, info.channels);
                 on(AudioEv::Opened(info));
                 if let Some(f) = first.take() {
                     let _ = f.send(Ok(()));
                 }
                 let mut last = Instant::now();
-                loop {
+                let mut checked = last;
+                let why = loop {
                     if stop.load(Ordering::Relaxed) {
-                        return;
+                        return Ok(None);
+                    }
+                    if checked.elapsed() >= Duration::from_millis(250) {
+                        if !current(&stream) {
+                            break "Windows 默认麦克风已切换".into();
+                        }
+                        checked = Instant::now();
                     }
                     match raw.recv_timeout(Duration::from_millis(50)) {
                         Ok(Raw::Data(d)) => {
                             (last, pause) = (Instant::now(), Duration::from_millis(100));
                             chunker.feed(d.into_iter(), |v| {
                                 on(AudioEv::Level(peak(&v)));
-                                let _ = tx.send(v);
+                                let _ = tx.send(v.into());
                             });
                         }
                         Ok(Raw::Err(e)) => match e.kind() {
                             cpal::ErrorKind::Xrun => on(AudioEv::Glitch),
-                            // the stream is still running after these
-                            cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied => {}
+                            // Even if the driver rerouted a running stream, refresh
+                            // its identity, tuning and in-flight speaker state.
+                            cpal::ErrorKind::DeviceChanged => break "输入设备已更改".into(),
+                            cpal::ErrorKind::RealtimeDenied => {}
                             _ => break e.to_string(),
                         },
                         Err(RecvTimeoutError::Timeout) if last.elapsed() < DEAD => {}
                         Err(RecvTimeoutError::Timeout) => break "没有数据".into(),
                         Err(RecvTimeoutError::Disconnected) => break "采集线程退出".into(),
                     }
-                }
-            }
+                };
+                Ok(Some(why))
+            }).join().expect("microphone capture thread")
+        });
+        let why = match attempt {
+            Ok(None) => return,
+            Ok(Some(why)) => why,
             Err(e) => match first.take() {
                 Some(f) => return drop(f.send(Err(e))),
                 None => format!("{e:#}"),
             },
         };
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
         on(AudioEv::Lost(why));
         std::thread::sleep(pause);
         pause = (pause * 2).min(Duration::from_secs(2));
@@ -331,6 +426,10 @@ pub fn measure(min: Duration, max: Duration, show: impl FnMut(&[Heard])) -> Vec<
 }
 
 pub fn start(src: &Source, tx: UnboundedSender<Vec<i16>>, on: impl Fn(AudioEv) + Send + 'static) -> Result<Capture> {
+    start_stream(src, tx, on)
+}
+
+pub fn start_stream<T: From<Vec<i16>> + Send + 'static>(src: &Source, tx: UnboundedSender<T>, on: impl Fn(AudioEv) + Send + 'static) -> Result<Capture> {
     let stop = Arc::new(AtomicBool::new(false));
     let s2 = stop.clone();
     match src {
@@ -342,7 +441,7 @@ pub fn start(src: &Source, tx: UnboundedSender<Vec<i16>>, on: impl Fn(AudioEv) +
                 for (i, c) in chunks.into_iter().chain(std::iter::repeat(vec![0i16; CHUNK])).enumerate() {
                     std::thread::sleep((t0 + Duration::from_millis(40 * (i as u64 + 1))).saturating_duration_since(Instant::now()));
                     on(AudioEv::Level(peak(&c)));
-                    if s2.load(Ordering::Relaxed) || tx.send(c).is_err() {
+                    if s2.load(Ordering::Relaxed) || tx.send(c.into()).is_err() {
                         return;
                     }
                     if i + 1 == n {
@@ -357,10 +456,14 @@ pub fn start(src: &Source, tx: UnboundedSender<Vec<i16>>, on: impl Fn(AudioEv) +
             // the stream is opened, kept and closed on its own thread
             std::thread::spawn(move || {
                 let open = |raw| {
+                    let apartment = AudioApartment::enter()?;
                     let (dev, info) = find_mic(&want)?;
-                    Ok((open(&dev, raw)?, info))
+                    let watch = want.is_empty().then(|| DefaultWatch::new(&dev)).transpose()?;
+                    let stream = open(&dev, raw)?;
+                    // Drop the stream and watcher before uninitializing COM.
+                    Ok(((stream, watch, apartment), info))
                 };
-                mic_loop(open, &tx, &on, &s2, first_tx)
+                mic_loop(open, |(_, watch, _)| watch.as_ref().is_none_or(DefaultWatch::current), &tx, on, &s2, first_tx)
             });
             first.recv().context("麦克风线程退出")??;
         }
@@ -408,11 +511,18 @@ mod tests {
 
     /// Fake microphone: every opening plays the next script.
     fn play(scripts: Vec<fn(&Sender<Raw>)>, ms: u64) -> (Vec<String>, usize) {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        play_with_default(scripts, ms, || true)
+    }
+
+    fn play_with_default(scripts: Vec<fn(&Sender<Raw>)>, ms: u64, current: impl Fn() -> bool + Sync) -> (Vec<String>, usize) {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<i16>>();
         let seen = std::sync::Mutex::new(vec![]);
         let (stop, (first, up)) = (AtomicBool::new(false), channel());
         let mut scripts = scripts.into_iter();
+        let mut previous = None;
         let open = |raw: Sender<Raw>| {
+            let thread = std::thread::current().id();
+            assert_ne!(previous.replace(thread), Some(thread), "retry must not reuse the invalidated COM apartment");
             let s = scripts.next().context("gone")?;
             s(&raw);
             // the returned value is the stream: it keeps the callbacks alive
@@ -432,7 +542,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(ms));
                 stop.store(true, Ordering::Relaxed);
             });
-            mic_loop(open, &tx, &on, &stop, first);
+            mic_loop(open, |_| current(), &tx, &on, &stop, first);
         });
         up.recv().unwrap().unwrap();
         (seen.into_inner().unwrap(), std::iter::from_fn(|| rx.try_recv().ok()).count())
@@ -472,6 +582,64 @@ mod tests {
         // the second one goes dead without any error
         let (seen, _) = play(vec![sound, sound], 2600);
         assert_eq!(seen, ["opened", "lost", "opened"]);
+    }
+
+    #[test]
+    fn rerouted_audio_never_uses_the_previous_device_identity() {
+        let (seen, count) = play(vec![
+            |tx| { fail(tx, cpal::ErrorKind::DeviceChanged); sound(tx); },
+            sound,
+        ], 600);
+        assert_eq!(seen, ["opened", "lost", "opened"]);
+        assert!((24..=25).contains(&count));
+    }
+
+    #[test]
+    fn changed_default_retries_with_a_fresh_stream() {
+        let (seen, count) = play(vec![
+            |tx| fail(tx, cpal::ErrorKind::StreamInvalidated),
+            |tx| fail(tx, cpal::ErrorKind::DeviceNotAvailable),
+            sound,
+        ], 700);
+        assert_eq!(seen, ["opened", "lost", "opened", "lost", "opened"]);
+        assert!((24..=25).contains(&count));
+    }
+
+    #[test]
+    fn pinned_stream_follows_a_default_change_even_without_a_driver_error() {
+        let changed = AtomicBool::new(false);
+        let (seen, chunks) = play_with_default(vec![sound, sound], 800, || changed.swap(true, Ordering::Relaxed));
+        assert_eq!(seen, ["opened", "lost", "opened"]);
+        assert!((48..=50).contains(&chunks));
+    }
+
+    #[test]
+    fn windows_apartment_mismatch_is_not_reported_as_permission_denied() {
+        for code in ["os error -2147417850", "HRESULT 0x80010106"] {
+            let err = mic_error(cpal::Error::with_message(cpal::ErrorKind::BackendError, code));
+            assert!(err.to_string().contains("线程初始化冲突"));
+            assert!(!err.to_string().contains("权限"));
+        }
+        assert!(mic_error(cpal::ErrorKind::PermissionDenied.into()).to_string().contains("拒绝"));
+        assert!(mic_error(cpal::ErrorKind::DeviceBusy.into()).to_string().contains("占用"));
+        assert!(mic_error(cpal::ErrorKind::DeviceNotAvailable.into()).to_string().contains("断开"));
+    }
+
+    #[test]
+    fn physical_default_and_windows_watcher_agree_without_capturing() {
+        std::thread::spawn(|| {
+            let _apartment = AudioApartment::enter().unwrap();
+            let Some((listed, _)) = mics().into_iter().find(|(_, info)| info.default) else { return };
+            let (device, info) = find_mic("").unwrap();
+            assert!(info.default);
+            assert_eq!(device.id().unwrap(), listed.id().unwrap());
+            let mut watch = DefaultWatch::new(&device).unwrap();
+            assert!(watch.current());
+            watch.id = String::from("other endpoint");
+            assert!(!watch.current());
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

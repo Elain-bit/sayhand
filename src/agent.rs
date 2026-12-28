@@ -12,7 +12,8 @@ use crate::executor::{ANY_WINDOW, Basis, Job, Kind, Next, OUT_OF_REACH, Outcome,
 use crate::annotate::{self, Cmd, Effect, How, Ink, Look, P, Place, Seen, Shape, Stay};
 use crate::ledger::{Hold, Ledger};
 use crate::level_meter::{Hint, Monitor, db};
-use crate::overlay::{Bar, Tip};
+use crate::overlay::{Bar, HudMood, Tip};
+use crate::tray::{TrayHandle, TrayState};
 use crate::{keys, say, ui};
 use crate::log::Log;
 use crate::frame_history::Pages;
@@ -23,7 +24,7 @@ use crate::crops::{self, Whole};
 use serde_json::json;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
@@ -128,11 +129,27 @@ pub enum Ev {
     Guard(GuardEv),
     ScreenWaited(u64),
     Audio(AudioEv),
+    SessionAudio(u64, AudioEv),
     /// What marks point at has moved, or is gone.
     Track(News),
     /// What was said while the key was held, or what to tell the user instead; and the recording if it could not be written down.
     Written(u64, Result<String, String>, Unwritten),
     Typed(crate::console_input::Typed),
+    /// Silent text command entered from the floating input box (works even while muted).
+    SilentInput(String),
+    /// Live toggle between execute mode and dry-run practice mode from the tray menu.
+    ToggleExecute,
+    /// Live toggle between always-on mode and wake-word mode from the tray menu.
+    ToggleWake,
+    /// Live toggle between Skydive Cloud and Wave HUD skins from the tray menu.
+    ToggleSkin,
+    ReloadVoice,
+    /// Live toggle for subtle audio chimes.
+    ToggleSound,
+    /// Live toggle for optional local Windows SAPI TTS reply playback.
+    ToggleTts,
+    /// Clean exit triggered from the system tray menu.
+    Quit,
 }
 
 /// Results of steps that were carried out begin with this.
@@ -476,6 +493,18 @@ struct Flight {
     misread: bool,
     /// So many milliseconds until it began to do something.
     first: Option<u64>,
+    /// Saved ask for plain_after_ms fast no-thinking backup race.
+    ask: Option<Ask>,
+    /// This flight is a plain (no-thinking) fallback race.
+    plain: bool,
+    /// Events buffered from a plain fallback until it commits a move or the thinking flight ends.
+    unsure: Option<Vec<((u32, u32), ModelEv)>>,
+}
+
+struct Filmed {
+    flight: u64,
+    part: [i32; 4],
+    seen: Instant,
 }
 
 impl Drop for Flight {
@@ -592,9 +621,13 @@ struct Session {
     id: u64,
     stop: Option<oneshot::Sender<()>>,
     audio_tx: mpsc::UnboundedSender<Vec<i16>>,
+    local_tx: Option<mpsc::UnboundedSender<crate::local_listener::Input>>,
+    _voice: Option<crate::tray::SingleInstance>,
     _audio: Option<audio::Capture>,
     _screen: Option<capture::Capture>,
     up: bool,
+    /// The recognizer can finish loading before a Bluetooth mic delivers PCM.
+    waiting_for_mic: bool,
     /// Live sees the screen as well; and what it should know about our work goes here.
     sees: bool,
     notes: mpsc::UnboundedSender<String>,
@@ -602,6 +635,7 @@ struct Session {
 
 pub struct Opts {
     pub source: Source,
+    pub mic_override: Option<String>,
     pub sim: Option<Arc<Sim>>,
     pub execute: bool,
     /// Play the wav while the session is still connecting, as a real microphone would.
@@ -661,6 +695,8 @@ pub struct Agent {
     sharp: bool,
     /// The part of the screen it wants to see enlarged, and the answer that asked for it.
     closer: Option<(u64, [i32; 4])>,
+    /// The part of the screen it wants to replay over the last 20 s (`watch`).
+    filmed: Option<Filmed>,
     /// What the user reads at the top of the screen.
     name: Option<String>,
     bar: Option<Bar>,
@@ -705,6 +741,9 @@ pub struct Agent {
     monitor: Monitor,
     mic: String,
     mic_lost: bool,
+    speaker_filter: bool,
+    voice_settings: crate::voice_prefs::Preferences,
+    voice_feedback: Option<(Instant, String)>,
     /// Chunks and overruns since the last `mic_level` line in the log, and when that was.
     mic_stats: (u32, u32, f32, Instant),
     counter: u64,
@@ -713,6 +752,32 @@ pub struct Agent {
     past: VecDeque<Past>,
     /// What Live said to itself last.
     said: (Instant, String),
+    /// Microphone muted by user hotkey (always-on voice mode).
+    muted: Arc<AtomicBool>,
+    /// True while an action, flight, or confirmation is active (allows stop/confirm words in wake-word mode).
+    voice_busy: Arc<AtomicBool>,
+    /// Live execute vs. dry-run toggle shared with input/executor/tray.
+    execute_flag: Arc<AtomicBool>,
+    /// Live wake-word mode flag shared with LocalListener/tray (false = always-on).
+    wake_enabled: Arc<AtomicBool>,
+    /// Live HUD skin flag shared with tray (0 = Wave, 1 = Cloud).
+    hud_skin: Arc<AtomicU8>,
+    /// Live audio chime flag shared with tray.
+    sound_effects: Arc<AtomicBool>,
+    /// Live local TTS reply flag shared with tray.
+    tts_reply: Arc<AtomicBool>,
+    /// Hot-reloaded local app/URL shortcuts & scene macros (`shortcuts.toml`).
+    shortcuts: crate::shortcuts::Shortcuts,
+    /// Hot-reloaded personal memory file (`memory.md`).
+    memory: crate::memory::Memory,
+    /// Recent step labels for the expandable HUD hover card.
+    recent_steps: VecDeque<String>,
+    /// Most recent full heard/typed utterance shown on the HUD hover card.
+    last_heard_card: String,
+    /// Shared floating HUD position state (for anchoring the silent input box).
+    hud_stop: Option<crate::overlay::StopButton>,
+    /// Optional Windows system tray handle (used in `sayhand-app.exe`).
+    tray: Option<TrayHandle>,
 }
 
 pub struct Parts {
@@ -731,6 +796,13 @@ pub struct Parts {
     pub ink: Ink,
     pub opts: Opts,
     pub hearing: Hearing,
+    pub tray: Option<TrayHandle>,
+    pub execute_flag: Arc<AtomicBool>,
+    pub wake_enabled: Arc<AtomicBool>,
+    pub hud_skin: Arc<AtomicU8>,
+    pub sound_effects: Arc<AtomicBool>,
+    pub tts_reply: Arc<AtomicBool>,
+    pub hud_stop: Option<crate::overlay::StopButton>,
 }
 
 /// The instructions say how large a text of ours usually is, as a part of the screen. Where that is far off, because the display has another shape
@@ -747,7 +819,9 @@ fn usual_text(screen: (u32, u32), scale: f32, sent: (u32, u32)) -> String {
 impl Agent {
     pub fn new(p: Parts) -> Self {
         let now = Instant::now();
-        let Parts { cfg, view, log, ledger, vision, store, pages, generation, next, tip, jobs, tx, ink, opts, hearing } = p;
+        let Parts { cfg, view, log, ledger, vision, store, pages, generation, next, tip, jobs, tx, ink, opts, hearing, tray, execute_flag, wake_enabled, hud_skin, sound_effects, tts_reply, hud_stop } = p;
+        let shortcuts = crate::shortcuts::Shortcuts::load(&cfg.session.shortcuts_file);
+        let memory = crate::memory::Memory::load(&cfg.session.memory_file);
         let practice = !opts.execute && opts.sim.is_none();
         let news = tx.clone();
         let tracker = Tracker::start(store.clone(), ink.watch.clone(), move |n| news.send(Ev::Track(n)).is_ok());
@@ -783,6 +857,7 @@ impl Agent {
             line_failed: Instant::now(),
             sharp: false,
             closer: None,
+            filmed: None,
             name: None,
             bar: None,
             greeted: now,
@@ -814,10 +889,26 @@ impl Agent {
             monitor: Monitor::new(now),
             mic: "测试音频".into(),
             mic_lost: false,
+            speaker_filter: false,
+            voice_settings: Default::default(),
+            voice_feedback: None,
             mic_stats: (0, 0, 0.0, now),
             counter: 1,
             past: VecDeque::new(),
             said: (now, String::new()),
+            muted: Arc::new(AtomicBool::new(false)),
+            voice_busy: Arc::new(AtomicBool::new(false)),
+            execute_flag,
+            wake_enabled,
+            hud_skin,
+            sound_effects,
+            tts_reply,
+            shortcuts,
+            memory,
+            recent_steps: VecDeque::new(),
+            last_heard_card: String::new(),
+            hud_stop,
+            tray,
         }
     }
 
@@ -826,7 +917,22 @@ impl Agent {
         self.counter
     }
 
+    // Voice changes take effect at the next session boundary; the overlay can
+    // update immediately without interrupting work or opening a microphone.
+    fn reload_preferences(&mut self) {
+        let Hearing::Local { cfg } = &self.hearing else { return };
+        if let Ok(prefs) = crate::voice_prefs::Preferences::load(std::path::Path::new(&cfg.preferences_file)) {
+            if let Some(skin) = prefs.hud.skin {
+                self.hud_skin.store(skin as u8, Ordering::Relaxed);
+            }
+            if self.session.is_none() { self.voice_settings = prefs; }
+            else { self.voice_settings.hud = prefs.hud; }
+        }
+    }
+
     pub async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Ev>) {
+        self.reload_preferences();
+        self.sync_tray();
         let t0 = Instant::now();
         let mut tick = tokio::time::interval(Duration::from_millis(40));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -839,7 +945,12 @@ impl Agent {
         let mut closing = tokio::signal::windows::ctrl_close().ok();
         loop {
             tokio::select! {
-                Some(ev) = rx.recv() => self.on(ev),
+                Some(ev) = rx.recv() => {
+                    if matches!(ev, Ev::Quit) {
+                        break;
+                    }
+                    self.on(ev);
+                }
                 _ = tick.tick() => {
                     self.on_tick();
                     if let Some(max) = self.opts.once {
@@ -898,36 +1009,202 @@ impl Agent {
                 }
             }
             Ev::Audio(e) => self.on_audio(e),
+            Ev::SessionAudio(id, e) => {
+                if self.session.as_ref().is_some_and(|s| s.id == id) {
+                    self.on_audio(e);
+                }
+            }
             Ev::Track(n) => self.on_track(n),
             Ev::Written(id, words, left) => self.on_written(id, words, left),
             Ev::Typed(t) => self.on_typed(t),
+            Ev::SilentInput(text) => self.on_silent_input(text),
+            Ev::ToggleExecute => {
+                if self.opts.sim.is_none() {
+                    let now_exec = !self.execute_flag.load(Ordering::Relaxed);
+                    self.execute_flag.store(now_exec, Ordering::Relaxed);
+                    self.opts.execute = now_exec;
+                    self.practice = !now_exec;
+                    let label = if now_exec { "执行模式" } else { "仅演练模式" };
+                    self.voice_feedback = Some((Instant::now(), format!("⚡ 已切换：{label}")));
+                    self.log.ev("mode_toggle", json!({"execute": now_exec}));
+                    say!("⚡ 模式已切换为：{label}");
+                    if let Some(t) = &self.tray {
+                        t.refresh();
+                    }
+                }
+            }
+            Ev::ReloadVoice => self.reload_preferences(),
+            Ev::ToggleWake => {
+                if self.voice_settings.mode == crate::voice_prefs::Mode::Noisy { return; }
+                let now_wake = !self.wake_enabled.load(Ordering::Relaxed);
+                self.wake_enabled.store(now_wake, Ordering::Relaxed);
+                let label = if now_wake { "唤醒词模式" } else { "免唤醒常开" };
+                self.voice_feedback = Some((Instant::now(), format!("⚡ 已切换：{label}")));
+                self.log.ev("wake_toggle", json!({"wake_enabled": now_wake}));
+                say!("⚡ 语音触发已切换为：{label}");
+                if let Some(t) = &self.tray {
+                    t.refresh();
+                }
+            }
+            Ev::ToggleSkin => {
+                use crate::overlay::HudSkin;
+                let cur = HudSkin::from_u8(self.hud_skin.load(Ordering::Relaxed));
+                let next = if cur == HudSkin::Aurora { HudSkin::Wave } else { HudSkin::Aurora };
+                self.hud_skin.store(next as u8, Ordering::Relaxed);
+                if let Hearing::Local { cfg } = &self.hearing {
+                    let path = std::path::Path::new(&cfg.preferences_file);
+                    if let Ok(mut prefs) = crate::voice_prefs::Preferences::load(path) {
+                        prefs.hud.skin = Some(next);
+                        if prefs.save(path).is_ok() { self.voice_settings.hud.skin = Some(next); }
+                    }
+                }
+                let label = if next == HudSkin::Aurora { "灵动星芒" } else { "极简声波" };
+                self.voice_feedback = Some((Instant::now(), format!("⚡ 悬浮球：{label}")));
+                self.log.ev("skin_toggle", json!({"skin": label}));
+                say!("⚡ 悬浮球样式已切换为：{label}");
+                if let Some(t) = &self.tray {
+                    t.refresh();
+                }
+            }
+            Ev::ToggleSound => {
+                let on = !self.sound_effects.load(Ordering::Relaxed);
+                self.sound_effects.store(on, Ordering::Relaxed);
+                if on {
+                    crate::sound::play(crate::sound::Chime::Fast);
+                }
+                let label = if on { "提示音已开" } else { "提示音已关" };
+                self.voice_feedback = Some((Instant::now(), format!("⚡ {label}")));
+                say!("⚡ {label}");
+            }
+            Ev::ToggleTts => {
+                let on = !self.tts_reply.load(Ordering::Relaxed);
+                self.tts_reply.store(on, Ordering::Relaxed);
+                if !on {
+                    crate::sound::stop_speaking();
+                }
+                let label = if on { "语音播报已开" } else { "语音播报已关" };
+                self.voice_feedback = Some((Instant::now(), format!("⚡ {label}")));
+                say!("⚡ {label}");
+            }
+            Ev::Quit => {}
         }
+        self.sync_tray();
         self.show_bar();
+    }
+
+    fn sync_tray(&self) {
+        let Some(tray) = &self.tray else { return };
+        let st = match &self.session {
+            None => TrayState::Standby,
+            Some(s) if !s.up => TrayState::Connecting,
+            Some(_) if self.muted.load(Ordering::Relaxed) => TrayState::Muted,
+            Some(_) if self.mic_lost => TrayState::Reconnecting,
+            Some(s) if s.waiting_for_mic => TrayState::Connecting,
+            Some(_) => TrayState::Active,
+        };
+        tray.set_voice_mode(self.voice_settings.mode);
+        tray.set_state(st);
     }
 
     /// What stands at the top of the screen while something is going on: what the model calls it, and the button that stops it.
     fn bar(&self) -> Option<Bar> {
-        if !self.session.as_ref().is_some_and(|s| s.up) {
+        let always = self.cfg.screen.hud_always;
+        let Some(s) = &self.session else {
+            if always {
+                if let Some((when, text)) = &self.voice_feedback && when.elapsed() < Duration::from_millis(1600) {
+                    return Some(self.at_the_top(text, false, HudMood::Paused));
+                }
+                let text = if self.reopen.is_some() { "等待重连..." } else { "待机中" };
+                return Some(Bar { idle: true, ..self.at_the_top(text, false, HudMood::Paused) });
+            }
             return None;
+        };
+        let muted = self.muted.load(Ordering::Relaxed);
+        if always && self.mic_lost && !muted {
+            return Some(self.at_the_top("麦克风重连中…", true, HudMood::Connecting));
+        }
+        if !s.up {
+            if !always {
+                return None;
+            }
+            let text = if matches!(self.hearing, Hearing::Local { .. }) { "加载语音..." } else { "正在连接..." };
+            return Some(self.at_the_top(text, true, HudMood::Connecting));
+        }
+        if s.waiting_for_mic && !muted {
+            return always.then(|| self.at_the_top("麦克风启动中…", true, HudMood::Connecting));
         }
         let t = &self.task;
         let begun = self.acting.is_some() || self.name.is_some() || t.steps.iter().any(|s| s.flight > 0);
         let working = begun && t.engaged && t.finished.is_none() && (!t.resting || t.waiting.is_some() || t.step) && !self.halted && self.paused.is_none() && self.confirm.is_none();
-        let text = match &self.name {
-            _ if self.recording() => return Some(self.at_the_top("聆听中", working)),
-            _ if self.listening() && !self.key_is_down() => return Some(self.at_the_top("正在转写", working)),
-            _ if !working && !self.whole() && self.greeted.elapsed() < GREETING => return Some(self.at_the_top("聆听中", false)),
-            _ if !working => return None,
-            Some(n) => n,
-            None if t.step => "等待用户操作",
-            None => "执行中",
-        };
-        Some(self.at_the_top(text, true))
+        if self.recording() {
+            return Some(self.at_the_top("聆听中", working || always, HudMood::Listening));
+        }
+        if self.listening() && !self.key_is_down() {
+            return Some(self.at_the_top("正在转写", working || always, HudMood::Working));
+        }
+        if working {
+            let text = match &self.name {
+                Some(n) => n.as_str(),
+                None if t.step => "等待用户操作",
+                None => "执行中",
+            };
+            return Some(self.at_the_top(text, true, HudMood::Working));
+        }
+        if always {
+            if muted {
+                return Some(self.at_the_top("已闭麦", true, HudMood::Muted));
+            }
+            if self.confirm.is_some() {
+                return Some(self.at_the_top("请确认操作", true, HudMood::Confirm));
+            }
+            if self.paused.is_some() {
+                return Some(self.at_the_top("已暂停", true, HudMood::Paused));
+            }
+            let live_words = self.monitor.current_caption();
+            if !live_words.is_empty() {
+                return Some(self.at_the_top(&ui::tail(live_words, 20), true, HudMood::Listening));
+            }
+            if let Some((when, text)) = &self.voice_feedback && when.elapsed() < Duration::from_millis(1600) {
+                return Some(self.at_the_top(text, true, HudMood::Listening));
+            }
+            let wake_on = self.wake_enabled.load(Ordering::Relaxed);
+            let idle_label = match &self.hearing {
+                Hearing::Local { .. } if self.voice_settings.mode == crate::voice_prefs::Mode::Noisy => "声纹待唤醒",
+                Hearing::Local { .. } if wake_on => "待唤醒",
+                Hearing::Local { .. } if self.speaker_filter => "声纹聆听中",
+                _ => "聆听中",
+            };
+            return Some(Bar { idle: matches!(self.hearing, Hearing::Local { .. }), ..self.at_the_top(idle_label, true, HudMood::Listening) });
+        }
+        if !self.whole() && !muted && self.greeted.elapsed() < GREETING {
+            return Some(self.at_the_top("聆听中", false, HudMood::Listening));
+        }
+        None
     }
 
-    fn at_the_top(&self, text: &str, stop: bool) -> Bar {
+    fn at_the_top(&self, text: &str, stop: bool, mood: HudMood) -> Bar {
         let d = self.view.displays().get(self.display).copied();
-        Bar { text: text.into(), stop, screen: d.map_or([0, 0, 1920, 1080], |d| [d.x, d.y, d.w as i32, d.h as i32]), scale: d.map_or(1.0, |d| d.scale as f32 / 100.0) }
+        let skin = crate::overlay::HudSkin::from_u8(self.hud_skin.load(Ordering::Relaxed));
+        let card = if self.cfg.screen.hud_always {
+            let (run, today, _) = self.ledger.spent();
+            let exec_lbl = if self.practice { "仅演练" } else { "执行" };
+            let wake_lbl = if self.voice_settings.mode == crate::voice_prefs::Mode::Noisy { "嘈杂 · 逐句唤醒" }
+                else if self.wake_enabled.load(Ordering::Relaxed) { "唤醒词" }
+                else { self.voice_settings.mode.label() };
+            let stats = if run > 0.0 {
+                format!("{exec_lbl} · {wake_lbl} · 本次 ${run:.4} / 今日 ${today:.3}")
+            } else {
+                format!("{exec_lbl} · {wake_lbl} · 今日 ${today:.3}")
+            };
+            crate::overlay::HudCard {
+                heard: self.last_heard_card.clone(),
+                steps: self.recent_steps.iter().cloned().collect(),
+                stats,
+            }
+        } else {
+            Default::default()
+        };
+        Bar { idle: false, hud: self.voice_settings.hud, skin, card, text: text.into(), stop, screen: d.map_or([0, 0, 1920, 1080], |d| [d.x, d.y, d.w as i32, d.h as i32]), scale: d.map_or(1.0, |d| d.scale as f32 / 100.0), mood }
     }
 
     fn show_bar(&mut self) {
@@ -935,7 +1212,7 @@ impl Agent {
         if bar == self.bar {
             return;
         }
-        self.log.ev("bar", json!({"what": match &bar { None => "off", Some(b) if !b.stop => "listening", _ if self.name.is_some() => "name", _ => "working" }}));
+        self.log.ev("bar", json!({"what": match &bar { None => "off", Some(b) if !b.stop && self.session.is_none() => "standby", Some(b) if !b.stop => "listening", _ if self.name.is_some() => "name", _ => "working" }}));
         // nothing for our pointer to do for now
         if bar.as_ref().is_none_or(|b| !b.stop) || self.task.step {
             self.tip.leave();
@@ -958,7 +1235,28 @@ impl Agent {
         }
         let id = self.next_id();
         let ((stop, stop_rx), (audio_tx, audio_rx), (notes, notes_rx)) = (oneshot::channel(), mpsc::unbounded_channel(), mpsc::unbounded_channel());
-        let mut s = Session { id, stop: Some(stop), audio_tx, _audio: None, _screen: None, up: false, sees: false, notes };
+        let (local_tx, local_rx) = mpsc::unbounded_channel();
+        let mut s = Session { id, stop: Some(stop), audio_tx, local_tx: None, _voice: None, _audio: None, _screen: None, up: false, waiting_for_mic: false, sees: false, notes };
+        if let Hearing::Local { cfg } = &self.hearing {
+            let ready = crate::tray::acquire_voice().and_then(|guard| {
+                let prefs = crate::local_listener::session_settings(cfg)?;
+                Ok((guard, prefs))
+            });
+            match ready {
+                Ok((guard, prefs)) => {
+                    self.voice_settings = prefs;
+                    s.local_tx = Some(local_tx);
+                    s._voice = Some(guard);
+                }
+                Err(e) => {
+                    say!("本地语音未开启：{e:#}");
+                    if self.tray.is_some() {
+                        std::thread::spawn(move || crate::tray::alert_error("本地语音未开启", &format!("{e:#}")));
+                    }
+                    return;
+                }
+            }
+        }
         if !self.whole() && (matches!(self.opts.source, Source::Mic(_)) || self.opts.early_audio) && !self.open_audio(&mut s) {
             return;
         }
@@ -978,6 +1276,18 @@ impl Agent {
             };
             let tx = self.tx.clone();
             tokio::spawn(listener.run(audio_rx, notes_rx, stop_rx, move |e| drop(tx.send(Ev::Listen(id, e)))));
+        } else if let Hearing::Local { cfg } = &self.hearing {
+            let listener = crate::local_listener::LocalListener {
+                cfg: cfg.clone(),
+                prefs: self.voice_settings.clone(),
+                shortcut_file: self.cfg.session.shortcuts_file.clone(),
+                log: self.log.clone(),
+                muted: self.muted.clone(),
+                busy: self.voice_busy.clone(),
+                wake_enabled: self.wake_enabled.clone(),
+            };
+            let tx = self.tx.clone();
+            tokio::spawn(listener.run(local_rx, stop_rx, move |e| drop(tx.send(Ev::Listen(id, e)))));
         } else {
             s.stop = None;
             self.open_whole(&mut s);
@@ -1001,32 +1311,70 @@ impl Agent {
         if whole {
             return self.play();
         }
-        say!("● 连接中");
+        if matches!(self.hearing, Hearing::Local { .. }) {
+            say!("● 正在加载本地语音模型…");
+        } else {
+            say!("● 连接中");
+        }
     }
 
     fn open_audio(&mut self, s: &mut Session) -> bool {
         let tx = self.tx.clone();
-        match audio::start(&self.opts.source, s.audio_tx.clone(), move |e| drop(tx.send(Ev::Audio(e)))) {
+        let id = s.id;
+        let capture = if let Some(local) = &s.local_tx {
+            use crate::local_listener::Input;
+            let source = match &self.opts.source {
+                Source::Mic(original) => Source::Mic(self.opts.mic_override.clone()
+                    .or_else(|| self.voice_settings.microphone.clone()).unwrap_or_else(|| original.clone())),
+                file => file.clone(),
+            };
+            let stream = local.clone();
+            audio::start_stream(&source, local.clone(), move |e| {
+                match &e {
+                    AudioEv::Opened(m) => { let _ = stream.send(Input::Device(m.name.clone())); }
+                    AudioEv::Lost(_) => { let _ = stream.send(Input::Reset); }
+                    _ => {}
+                }
+                let _ = tx.send(Ev::SessionAudio(id, e));
+            })
+        } else {
+            audio::start(&self.opts.source, s.audio_tx.clone(), move |e| drop(tx.send(Ev::SessionAudio(id, e))))
+        };
+        match capture {
             Ok(a) => {
+                s.waiting_for_mic = s.local_tx.is_some() && matches!(self.opts.source, Source::Mic(_));
                 s._audio = Some(a);
                 true
             }
             Err(e) => {
                 say!("无法打开麦克风：{e:#}");
+                if self.tray.is_some() {
+                    std::thread::spawn(move || crate::tray::alert_error("无法打开麦克风", &format!("{e:#}")));
+                }
                 false
             }
         }
     }
 
     fn on_audio(&mut self, e: AudioEv) {
-        if matches!(e, AudioEv::Opened(_) | AudioEv::Level(_)) {
+        if matches!(e, AudioEv::Level(_)) {
             self.mic_is_open();
         }
         match e {
             AudioEv::Opened(m) => {
+                if matches!(self.hearing, Hearing::Local { .. }) && let Some(s) = &mut self.session {
+                    s.waiting_for_mic = true;
+                }
+                self.voice_feedback = None;
                 self.log.ev("mic_open", json!({"name": m.name, "default": m.default, "rate": m.rate, "channels": m.channels, "format": m.format}));
                 // the one announced at the start needs no second line
                 let (back, m2) = (std::mem::take(&mut self.mic_lost), m.to_string());
+                if back {
+                    self.monitor = Monitor::new(Instant::now());
+                    if m.name != self.mic && matches!(self.hearing, Hearing::Local { .. }) {
+                        self.voice_feedback = Some((Instant::now(), format!("已切换 · {}", ui::tail(&m.name, 28))));
+                    }
+                }
                 if back || m2 != self.opts.mic {
                     say!("麦克风{}：{m2}", if back { "已恢复" } else { "" });
                     self.opts.mic = m2;
@@ -1034,12 +1382,22 @@ impl Agent {
                 self.mic = m.name;
             }
             AudioEv::Level(l) => {
-                self.monitor.level(l);
-                let s = &mut self.mic_stats;
-                (s.0, s.2) = (s.0 + 1, s.2.max(l));
+                let first = self.session.as_mut().is_some_and(|s| std::mem::take(&mut s.waiting_for_mic) && s.up);
+                if !self.muted.load(Ordering::Relaxed) {
+                    if first { self.chime(crate::sound::Chime::Wake); }
+                    self.monitor.level(l);
+                    if !matches!(self.hearing, Hearing::Local { .. }) {
+                        self.tip.level(l);
+                    }
+                    let s = &mut self.mic_stats;
+                    (s.0, s.2) = (s.0 + 1, s.2.max(l));
+                } else {
+                    self.tip.level(0.0);
+                }
             }
             AudioEv::Glitch => self.mic_stats.1 += 1,
             AudioEv::Lost(why) => {
+                self.tip.level(0.0);
                 self.log.ev("mic_lost", json!({"why": why}));
                 if !std::mem::replace(&mut self.mic_lost, true) {
                     say!("麦克风中断：{why}，正在重新打开");
@@ -1055,9 +1413,18 @@ impl Agent {
     /// The live line, finished captions, and a word when speech gets lost on the way.
     fn show(&mut self, now: Instant) {
         let up = self.session.as_ref().is_some_and(|s| s.up);
+        let muted = self.muted.load(Ordering::Relaxed);
         let state = match &self.session {
             Some(_) if self.whole() => self.listening_line(),
+            Some(s) if s.up && muted => {
+                if self.cfg.hotkeys.mute.trim().is_empty() {
+                    "🔇 已闭麦".into()
+                } else {
+                    format!("🔇 已闭麦（{} 恢复）", keys::pretty(&self.cfg.hotkeys.mute))
+                }
+            }
             Some(s) if s.up => self.monitor.live_line(self.paused.is_some()),
+            Some(_) if matches!(self.hearing, Hearing::Local { .. }) => "○ 加载本地语音模型中".into(),
             Some(_) => "○ 连接中".into(),
             None if self.reopen.is_some() => "○ 语音连接已断开，等待重连".into(),
             None if self.whole() => self.listening_line(),
@@ -1071,7 +1438,7 @@ impl Agent {
             say!("{c}");
         }
         // whoever only listens while a key is held knows without hints whether there was anything to hear
-        if !up || self.whole() {
+        if !up || self.whole() || muted {
             return;
         }
         if self.mic_stats.3.elapsed() > Duration::from_secs(5) {
@@ -1095,6 +1462,7 @@ impl Agent {
     }
 
     fn finish_session(&mut self, mut s: Session) {
+        self.reload_preferences();
         if let Some(stop) = s.stop.take() {
             let _ = stop.send(());
         }
@@ -1102,6 +1470,8 @@ impl Agent {
 
     fn close_session(&mut self, why: &str) {
         if let Some(s) = self.session.take() {
+            crate::sound::stop_speaking();
+            self.chime(crate::sound::Chime::Standby);
             self.finish_session(s);
             self.talks.clear();
             self.stop_task(why);
@@ -1113,12 +1483,56 @@ impl Agent {
     }
 
     fn on_listen(&mut self, e: ListenEv) {
+        if matches!(self.hearing, Hearing::Local { .. })
+            && (self.mic_lost || self.muted.load(Ordering::Relaxed) || self.session.as_ref().is_some_and(|s| s.waiting_for_mic))
+            && matches!(e, ListenEv::Heard { .. } | ListenEv::Decision { .. } | ListenEv::VoiceRejected { .. } | ListenEv::VoiceIgnored(_) | ListenEv::LocalControl { .. })
+        {
+            return;
+        }
         match e {
+            ListenEv::LocalControl { phrase, end_ms } => {
+                // This is already an entire sentence. No second 450 ms wait,
+                // no speculative text request, and no affirmative shortcut.
+                if !matches!(self.hearing, Hearing::Local { .. }) { return; }
+                self.voice_feedback = None;
+                self.log.ev("local_control", json!({"end_ms": end_ms}));
+                if self.confirm.is_some() {
+                    self.answer(false, "the user refused");
+                    self.task.finished = Some(Instant::now());
+                } else {
+                    self.stop_task(SAID_STOP);
+                }
+                say!("■ {phrase}");
+            }
+            ListenEv::SpeakerFilter(enabled) => {
+                self.speaker_filter = enabled;
+                self.voice_feedback = None;
+            }
+            ListenEv::VoiceIgnored(reason) => {
+                let now = Instant::now();
+                self.monitor.filtered(now);
+                // Avoid opening the HUD repeatedly for ordinary conversation.
+                if reason != crate::local_listener::CHAT {
+                    self.voice_feedback = Some((now, reason.to_owned()));
+                }
+            }
+            ListenEv::VoiceRejected { error } => {
+                let now = Instant::now();
+                self.monitor.filtered(now);
+                self.voice_feedback = Some((now, if error { "声纹检查失败".into() } else { "声纹未匹配".into() }));
+            }
             ListenEv::Up { ms, sees } => {
+                if !self.session.as_ref().is_some_and(|s| s.waiting_for_mic) {
+                    self.chime(crate::sound::Chime::Wake);
+                }
                 self.log.ev("ears_up", json!({"ms": ms, "sees": sees}));
                 let back = std::mem::take(&mut self.reconnects) > 0;
                 self.monitor = Monitor::new(Instant::now());
-                say!("● 会话已开始（{ms} ms，{}）", if sees { "音频和屏幕" } else { "仅音频" });
+                if matches!(self.hearing, Hearing::Local { .. }) {
+                    say!("● 本地语音已就绪（{ms} ms，仅 CPU / 0 显存，{}）", self.how_to_talk());
+                } else {
+                    say!("● 会话已开始（{ms} ms，{}）", if sees { "音频和屏幕" } else { "仅音频" });
+                }
                 if let Some(mut s) = self.session.take() {
                     (s.up, s.sees) = (true, sees);
                     self.greeted = Instant::now();
@@ -1129,6 +1543,14 @@ impl Agent {
                 }
                 if back {
                     self.after_the_break();
+                }
+            }
+            ListenEv::VoiceLevel(level) => {
+                if !self.muted.load(Ordering::Relaxed) && !self.mic_lost {
+                    if level > 0.0 {
+                        self.voice_feedback = None;
+                    }
+                    self.tip.level(level);
                 }
             }
             ListenEv::Heard { text, end_ms } => self.on_heard(&text, end_ms),
@@ -1148,12 +1570,20 @@ impl Agent {
                 self.said.1 += &t;
                 self.log.ev("live_said", json!({"text": self.log.private(&t)}));
             }
+            ListenEv::Note(t) => say!("● {t}"),
             ListenEv::Warn(e) => say!("Live 错误：{e}"),
             ListenEv::Down { error } => {
                 self.session = None;
                 self.log.ev("ears_down", json!({"error": error}));
                 if let Some(e) = error {
                     say!("语音连接断开：{e}");
+                    if matches!(self.hearing, Hearing::Local { .. }) {
+                        self.stop_task("本地语音异常");
+                        if self.tray.is_some() {
+                            std::thread::spawn(move || crate::tray::alert_error("本地语音不可用", &e));
+                        }
+                        return;
+                    }
                     self.reconnects += 1;
                     if matches!(self.opts.source, Source::Wav(_)) || self.reconnects > RETRIES {
                         self.stop_task("语音连接断开");
@@ -1179,6 +1609,8 @@ impl Agent {
     // ---- listening ----
 
     fn on_heard(&mut self, text: &str, end_ms: u64) {
+        crate::sound::stop_speaking();
+        self.voice_feedback = None;
         let now = Instant::now();
         self.last_voice = now;
         self.monitor.heard(text, now);
@@ -1191,6 +1623,7 @@ impl Agent {
         }
         t.utterance += text;
         t.heard += text;
+        self.last_heard_card = clip(t.heard.trim(), 36);
         t.phrase_checked = false;
         if !t.nothing_new(text) {
             t.unseen.get_or_insert(now);
@@ -1203,13 +1636,28 @@ impl Agent {
         }
         self.log.ev("heard", json!({"text": self.log.private(text), "end_ms": end_ms}));
         // the request may be turning around: nothing decided before these words may still be carried out
-        if self.confirm.is_none() && phrases::turned_around(&self.task.heard, text.len()) && (self.acting.is_some() || !self.flights.is_empty()) {
-            self.log.ev("turned_around", json!({}));
-            self.interrupt();
-            self.halted = true;
-            self.unname();
-            if self.acting.is_none() {
-                self.ask("correction");
+        if self.confirm.is_none() && (self.acting.is_some() || !self.flights.is_empty()) {
+            if phrases::turned_around(&self.task.heard, text.len()) {
+                self.log.ev("turned_around", json!({}));
+                self.interrupt();
+                self.halted = true;
+                self.unname();
+                if self.acting.is_none() {
+                    self.ask("correction");
+                }
+            } else if (self.acting.is_some() || !self.task.steps.is_empty())
+                && !self.task.nothing_new(text)
+                && text.chars().filter(|c| c.is_alphanumeric()).count() >= 2
+            {
+                // Mid-task barge-in: let the single in-progress action finish safely, drop stale queued steps
+                // and unstarted flights so DeepSeek immediately reacts to the user's new words.
+                self.log.ev("barge_in", json!({"chars": text.chars().count()}));
+                if let Some(a) = &mut self.acting {
+                    a.queue.clear();
+                    a.closed = true;
+                }
+                self.drop_flights(|f| !f.won && !f.got);
+                self.dirty = true;
             }
         }
         // the previous piece was meant for us, so this one most likely is too: no need to wait for the verdict
@@ -1235,6 +1683,11 @@ impl Agent {
         let len = self.task.heard.len();
         if actionable < self.cfg.live.act_gate || self.flights.values().any(|f| !f.quick && !f.used && f.known.heard == len) {
             return; // not certain yet, or these words are already being looked at
+        }
+        // Hold standalone local commands/shortcuts for PHRASE_SETTLED (450 ms) so they execute at 0ms/$0 locally
+        // unless the user keeps speaking into a longer compound task.
+        if self.confirm.is_none() && self.acting.is_none() && self.task.steps.is_empty() && self.matches_local_instant(&self.task.heard.clone()) {
+            return;
         }
         self.task.engaged = true;
         if let Some(c) = &self.confirm {
@@ -1362,11 +1815,23 @@ impl Agent {
             Arc::make_mut(&mut self.vision).case.screens = several;
         }
         let back = if looks { vec![] } else { self.task.back.clone() };
+        // Mask sensitive windows locally before generating crops or encoding JPEG for the cloud model.
+        // Keep unmasked `frame` in `Basis` / `Known` so Executor drift checks match live captures.
+        let (send_frame, masked_rects) = if self.opts.sim.is_none() && !cfg!(test) {
+            crate::privacy::mask_frame_rects(&frame, &self.cfg.screen.privacy_mask)
+        } else {
+            (frame.clone(), vec![])
+        };
+        let masked_count = masked_rects.len();
+        if masked_count > 0 {
+            self.log.ev("privacy_masked", json!({"windows": masked_count}));
+        }
         // without a memory of earlier pictures each of them has to be a good one
         let small = self.vision.case.small && conn.is_some() && !self.sharp;
-        let size = self.vision.size(&frame, small);
-        let views = if looks { vec![] } else { self.views(&frame, size) };
-        let images = 1 + back.len() + views.len();
+        let size = self.vision.size(&send_frame, small);
+        let views = if looks { vec![] } else { self.views(&send_frame, size) };
+        let film = if looks { None } else { self.film(&send_frame, size) };
+        let images = 1 + back.len() + views.len() + film.as_ref().is_some_and(|f| !f.px.is_empty()) as usize;
         let Some(hold) = self.ledger.hold(&self.cfg.provider.model, &self.cfg.provider.tier, images) else {
             return self.close_session("达到费用上限");
         };
@@ -1402,23 +1867,113 @@ impl Agent {
         self.log.ev("ask", json!({"id": id, "why": why, "heard": self.task.heard.chars().count(), "images": images, "height": size.1, "parts": views.iter().map(|v| v.area).collect::<Vec<_>>(), "screen": frame.display + 1, "think": think,
             "line": conn, "from": self.head.as_ref().map(|h| h.flight), "tokens": self.head.as_ref().map(|h| h.tokens)}));
         let layout = displays::layout(&self.view.displays(), frame.display);
+        let memory_block = if self.head.is_none() && self.opts.sim.is_none() && !cfg!(test) {
+            self.memory.prompt_block()
+        } else {
+            String::new()
+        };
         let mut text = match &self.head {
             Some(h) => {
                 let moved = h.known.frame.display != frame.display && !layout.is_empty();
                 self.news(h) + &if moved { format!("\n{layout}") } else { String::new() } + &self.pages.list(&frame, h.known.page)
             }
-            None => self.task.prompt(&layout, &self.ink.watch.seen()) + &self.earlier() + &self.pages.list(&frame, 0),
+            None => self.task.prompt(&layout, &self.ink.watch.seen()) + &memory_block + &self.earlier() + &self.pages.list(&frame, 0),
         };
         text += &(self.murmur() + &self.marks_text(&frame, size));
         text += &self.notes(why, long.then(|| acts - self.task.spoken.1), think);
         text += &self.state(&frame, size);
+        if self.cfg.screen.uia_hints && !looks && self.opts.sim.is_none() && !cfg!(test) {
+            let (uia_text, uia_count) = crate::uia::foreground_hints(&frame, size, &masked_rects);
+            if uia_count > 0 {
+                self.log.ev("uia_hints", json!({"controls": uia_count}));
+                text += &uia_text;
+            }
+        }
+        if masked_count > 0 {
+            text += &format!(
+                "\n[Privacy] {masked_count} sensitive window region(s) were blacked out locally before upload; never try to read, guess, or click inside dark masked privacy boxes."
+            );
+        }
         let link = conn.map(|conn| Link {
             conn,
             from: self.head.as_ref().map(|h| h.at.clone()),
             results: self.head.as_ref().map_or(vec![], |h| self.results(h)),
             thinking: self.head.as_ref().is_some_and(|h| h.known.think),
         });
-        self.launch(id, why, Ask { frame: Some(frame), back, text, marks: (false, false), views, think, size, link }, hold, basis, known);
+        if self.head.is_none() {
+            self.filmed = None;
+        }
+        let scale = self.view.scale(frame.display) as f64;
+        let ask = Ask { frame: Some(send_frame), back, text, marks: (false, false), views, film, think, plain: false, size, scale, link };
+        let again = (self.cfg.provider.plain_after_ms > 0 && !looks && !think).then(|| ask.clone());
+        self.launch(id, why, ask, hold, basis, known);
+        if let Some(f) = self.flights.get_mut(&id) {
+            f.ask = again;
+        }
+    }
+
+    /// Replay strip of the region the model asked to `watch` over the last 20 seconds.
+    fn film(&self, frame: &Frame, sent: (u32, u32)) -> Option<crops::Strip> {
+        let f = self.filmed.as_ref().filter(|f| self.head.as_ref().is_none_or(|h| h.flight <= f.flight))?;
+        let did = self.task.steps.iter().any(|s| s.flight == f.flight && !s.mark);
+        let since = if did { f.seen } else { Instant::now().checked_sub(crate::replay::MEMORY).unwrap_or(f.seen) };
+        let scale = self.view.scale(frame.display) as f64;
+        let whole = Whole { screen: (frame.w, frame.h), sent, scale };
+        let [x0, y0, x1, y1] = f.part;
+        let a = frame.from_desktop(x0 as f32, y0 as f32, sent);
+        let b = frame.from_desktop(x1 as f32, y1 as f32, sent);
+        whole.film(&self.store, [a.0, a.1, b.0, b.1], since, !did)
+    }
+
+    /// If a request keeps thinking with no action for `plain_after_ms`, race a fast no-thinking backup; whichever moves first wins.
+    fn ask_plainly(&mut self) {
+        let after = Duration::from_millis(self.cfg.provider.plain_after_ms);
+        let busy = self.acting.is_some() || self.marking.is_some() || self.paused.is_some() || self.confirm.is_some() || self.look.is_some() || self.held.is_some() || self.task.finished.is_some();
+        if after.is_zero() || busy || self.flights.values().any(|f| f.plain || !f.quick && f.got) {
+            return;
+        }
+        let ponders = self.cfg.provider.ponders();
+        let Some((&of, f)) = self.flights.iter_mut().rfind(|(_, f)| f.ask.is_some() && (ponders || f.think) && f.t0.elapsed() > after) else { return };
+        let (ms, why, mut ask, mut basis, mut known) = (f.t0.elapsed().as_millis() as u64, f.why, f.ask.take().expect("just looked"), f.basis.clone(), f.known.clone());
+        self.flights.values_mut().filter(|f| f.t0.elapsed() > after).for_each(|f| f.ask = None);
+        let Some(hold) = self.ledger.hold(&self.cfg.provider.model, &self.cfg.provider.tier, ask.images()) else { return };
+        if let Some(frame) = self.picture().filter(|f| f.display == basis.frame.display) {
+            let (send_frame, _) = if self.opts.sim.is_none() && !cfg!(test) {
+                crate::privacy::mask_frame_rects(&frame, &self.cfg.screen.privacy_mask)
+            } else {
+                (frame.clone(), vec![])
+            };
+            (ask.frame, known.frame) = (Some(send_frame), frame.clone());
+            (basis.frame, basis.foreground) = (frame, self.foreground());
+        }
+        ask.plain = true;
+        let id = self.next_id();
+        self.log.ev("plain", json!({"id": id, "of": of, "ms": ms}));
+        self.launch(id, why, ask, hold, basis, known);
+        if let Some(f) = self.flights.get_mut(&id) {
+            (f.plain, f.hedged, f.unsure) = (true, true, Some(vec![]));
+        }
+    }
+
+    /// Buffer a plain fallback's events until it commits an action/mark or the thinking request finishes.
+    fn sure(&mut self, id: u64, size: (u32, u32), e: ModelEv) {
+        let thinks = self.flights.values().any(|f| !f.quick && !f.plain && !f.used);
+        let Some(kept) = self.flights.get_mut(&id).and_then(|f| f.unsure.as_mut()) else { return };
+        let moves = match &e {
+            ModelEv::Aim { .. } => true,
+            ModelEv::Call { action, .. } => action.by_hand() && !matches!(action, Action::Wait { .. } | Action::Pause { .. }) || action.is_mark(),
+            _ => false,
+        };
+        let over = matches!(e, ModelEv::End { .. } | ModelEv::Failed(_));
+        kept.push((size, e));
+        if moves || over && !thinks {
+            let kept = std::mem::take(kept);
+            self.flights.get_mut(&id).expect("just looked").unsure = None;
+            kept.into_iter().for_each(|(size, e)| self.on_model(id, size, e));
+        } else if over && let Some(f) = self.flights.remove(&id) {
+            let wanted: Vec<_> = f.unsure.iter().flatten().filter_map(|k| if let ModelEv::Call { action, .. } = &k.1 { Some(action.name()) } else { None }).collect();
+            self.log.ev("set_aside", json!({"id": id, "ms": f.t0.elapsed().as_millis() as u64, "wanted": wanted}));
+        }
     }
 
     /// Parts of the screen that go along enlarged: what the model wanted to see, the place it has pressed without anything happening there,
@@ -1597,6 +2152,7 @@ impl Agent {
             self.sharp = false;
         }
         self.closer.take_if(|c| c.0 < flight);
+        self.filmed.take_if(|f| f.flight < flight);
         self.fates.retain(|f| f.0 >= flight);
         self.head = Some(Head { flight, at, calls, tokens, known });
     }
@@ -1629,8 +2185,8 @@ impl Agent {
         }
     }
 
-    /// A name for the user or a note for later: neither done to the computer nor drawn.
-    fn jot(&mut self, flight: u64, call: String, a: Action) {
+    /// A name for the user, a note for later, or a watch region: neither done to the computer nor drawn.
+    fn jot(&mut self, flight: u64, call: String, a: Action, size: (u32, u32)) {
         self.counter += 1;
         let (id, label) = (self.counter as usize, a.label());
         say!("◆ {label}");
@@ -1639,6 +2195,16 @@ impl Agent {
                 self.name = name.as_ref().map(|n| clip(n.trim(), 16)).filter(|n| !n.is_empty());
                 (self.halted, self.task.resting) = (false, false);
                 if name.is_some() { "shown at the top of the screen" } else { "taken away" }
+            }
+            Action::Watch { part: [x, y, a, b] } => {
+                if let Some(f) = self.flights.get(&flight).filter(|_| self.vision.case.film) {
+                    let p0 = f.basis.frame.to_desktop(*x, *y, size);
+                    let p1 = f.basis.frame.to_desktop(*a, *b, size);
+                    self.filmed = Some(Filmed { flight, part: [p0.0, p0.1, p1.0, p1.1], seen: f.t0 });
+                    "watching; the next screenshot will show what came and went there"
+                } else {
+                    "film replay is disabled"
+                }
             }
             _ => "kept",
         };
@@ -1725,10 +2291,13 @@ impl Agent {
     /// Words only, no screenshot: much faster, and enough to know that an app has to be opened.
     fn ask_quick(&mut self) {
         let len = self.task.heard.len();
-        let quick = || self.flights.values().filter(|f| f.quick);
         if !self.cfg.model.quick || self.session.is_none() || self.paused.is_some() || self.confirm.is_some() || self.acting.is_some() {
             return;
         }
+        if self.task.steps.is_empty() && self.matches_local_instant(&self.task.heard.clone()) {
+            return;
+        }
+        let quick = || self.flights.values().filter(|f| f.quick);
         if quick().any(|f| f.known.heard == len) || self.task.trouble > 4 {
             return;
         }
@@ -1761,7 +2330,7 @@ impl Agent {
         let (vision, tx) = (self.vision.clone(), self.tx.clone());
         let h = tokio::spawn(async move { vision.ask(ask, hold, |size, e| drop(tx.send(Ev::Model(id, size, e)))).await });
         let abort = (!lined).then(|| h.abort_handle());
-        self.flights.insert(id, Flight { t0: Instant::now(), why, basis, abort, known, won: false, quick, got: false, used: false, hedged: false, think, waits: None, alive: Instant::now(), heard_of: Instant::now(), misread: false, first: None });
+        self.flights.insert(id, Flight { t0: Instant::now(), why, basis, abort, known, won: false, quick, got: false, used: false, hedged: false, think, waits: None, alive: Instant::now(), heard_of: Instant::now(), misread: false, first: None, ask: None, plain: false, unsure: None });
     }
 
     fn foreground(&self) -> u64 {
@@ -1788,6 +2357,9 @@ impl Agent {
     }
 
     fn on_model(&mut self, id: u64, size: (u32, u32), e: ModelEv) {
+        if self.flights.get(&id).is_some_and(|f| f.unsure.is_some()) {
+            return self.sure(id, size, e);
+        }
         // nobody else is at work, or this answer has been drawing so far
         let mine = self.acting.as_ref().is_none_or(|a| a.flight == id && a.running.is_none() && self.marking.is_some());
         let Some(f) = self.flights.get_mut(&id) else {
@@ -1843,7 +2415,7 @@ impl Agent {
                     // whoever is at work may name and note things; an answer that comes too late may not
                     if self.acting.as_ref().is_none_or(|a| a.flight == id) && !f.looks() {
                         f.won = true;
-                        self.jot(id, call, action);
+                        self.jot(id, call, action, size);
                     }
                     return;
                 }
@@ -2119,6 +2691,8 @@ impl Agent {
             self.task.finished = Some(Instant::now());
             (self.name, self.task.step, self.task.told) = (None, false, false);
             self.tell("做完了");
+            self.chime(crate::sound::Chime::Done);
+            self.push_step_card("✓ 完成".into());
             say!("✓ 完成");
         }
     }
@@ -2221,7 +2795,17 @@ impl Agent {
         self.counter += 1;
         let id = self.counter as usize;
         let label = a.label();
-        if result.starts_with("failed") { say!("→ {label}（失败）") } else if let Action::Reply { text, .. } = &a { say!("→ 回复：{}", text.trim()) } else { say!("→ {label}") }
+        if result.starts_with("failed") {
+            say!("→ {label}（失败）")
+        } else if let Action::Reply { text, .. } = &a {
+            say!("→ 回复：{}", text.trim());
+            self.push_step_card(format!("💬 {}", clip(text.trim(), 24)));
+            if self.tts_reply.load(Ordering::Relaxed) {
+                crate::sound::speak(text);
+            }
+        } else {
+            say!("→ {label}")
+        }
         self.task.steps.push(Step { flight, private: a.private(), mark: true, made, call: call.unwrap_or_default(), ..Step::plain(id, &a.describe(), &label, result) });
         (self.task.engaged, self.task.touched) = (true, Instant::now());
         true
@@ -2560,6 +3144,8 @@ impl Agent {
         };
         say!("→ {}（{result}）", st.label);
         let news = format!("{}（{result}）", st.label);
+        let step_card = format!("→ {}", clip(&st.label, 24));
+        self.push_step_card(step_card);
         self.tell(&news);
         // the rest is only given up if this step could not be done at all, or the user has something else in mind by now
         let going = matches!(o.kind, Kind::Done { .. }) && self.generation.load(Ordering::Relaxed) == a.generation;
@@ -2644,7 +3230,7 @@ impl Agent {
     /// End the current task. It is kept, for the user may want to go on with it.
     fn stop_task(&mut self, why: &str) {
         self.drop_work();
-        (self.name, self.halted, self.sharp, self.closer) = (None, false, false, None);
+        (self.name, self.halted, self.sharp, self.closer, self.filmed) = (None, false, false, None, None);
         let by_user = matches!(why, SAID_STOP | HOTKEY_STOP | PRESSED_STOP);
         if by_user {
             // not even a look whether the texts on the screen are still needed
@@ -2656,6 +3242,11 @@ impl Agent {
         if task.engaged || !task.steps.is_empty() {
             self.log.ev("task_end", json!({"why": why, "steps": task.steps.len()}));
             self.remember(task, by_user);
+            // DeepSeek resends every prior screenshot on each step; compact heavy image history once a task ends
+            // (its text summary stays available in `self.past`) so the next task stays fast (~1 s).
+            if self.cfg.provider.api == crate::config::Api::DeepSeek && self.head.as_ref().is_some_and(|h| h.tokens > 8_000) {
+                self.begin_anew("task_done");
+            }
         }
     }
 
@@ -2698,7 +3289,7 @@ impl Agent {
             self.ink.post(Cmd::Put { id: QUESTION.into(), shape, text, look, stay: Stay::Keep, answer: true, with: None, place });
         }
         if self.opts.execute {
-            let _ = unsafe { windows::Win32::System::Diagnostics::Debug::MessageBeep(windows::Win32::UI::WindowsAndMessaging::MB_ICONASTERISK) };
+            self.chime(crate::sound::Chime::Confirm);
         }
     }
 
@@ -2739,8 +3330,44 @@ impl Agent {
                 say!("快捷键不完整：{n} {what}，应为 {}", keys::pretty(&self.cfg.hotkeys.toggle));
             }
             GuardEv::Talk(down) => self.on_talk(down),
+            GuardEv::Mute => {
+                self.voice_feedback = None;
+                let now_muted = !self.muted.load(Ordering::Relaxed);
+                self.muted.store(now_muted, Ordering::Relaxed);
+                if let Some(stream) = self.session.as_ref().and_then(|s| s.local_tx.as_ref()) {
+                    // Even a mute shorter than a single capture packet cuts
+                    // the utterance and clears the local decoder's pre-roll.
+                    let _ = stream.send(crate::local_listener::Input::Reset);
+                }
+                self.log.ev("mic_mute", json!({"muted": now_muted}));
+                if now_muted {
+                    if self.cfg.hotkeys.mute.trim().is_empty() {
+                        say!("🔇 麦克风已闭麦");
+                    } else {
+                        say!("🔇 麦克风已闭麦（再按 {} 恢复）", keys::pretty(&self.cfg.hotkeys.mute));
+                    }
+                } else {
+                    self.monitor = Monitor::new(Instant::now());
+                    say!("🎤 麦克风已恢复监听（{}）", self.how_to_talk());
+                }
+            }
+            GuardEv::OpenInput => {
+                let anchor = self.hud_stop.as_ref().and_then(|s| s.icon_center());
+                let tx = self.tx.clone();
+                crate::silent_input::open(anchor, move |text| {
+                    let _ = tx.send(Ev::SilentInput(text));
+                });
+            }
+            GuardEv::IconClick => {
+                if self.session.is_none() {
+                    self.open_session();
+                } else if self.muted.load(Ordering::Relaxed) {
+                    self.on_guard(GuardEv::Mute);
+                }
+            }
             GuardEv::Confirm => self.answer(true, CONFIRMED),
             GuardEv::Stop => {
+                crate::sound::stop_speaking();
                 self.talks.clear();
                 self.stop_task(HOTKEY_STOP);
                 self.ink.post(Cmd::Erase { which: annotate::Which::All });
@@ -2748,6 +3375,17 @@ impl Agent {
                 say!("■ 已停止");
             }
             GuardEv::Halt => {
+                crate::sound::stop_speaking();
+                if self.confirm.is_some() {
+                    self.answer(false, "the user refused");
+                    self.task.finished = Some(Instant::now());
+                    return;
+                }
+                let idle = self.acting.is_none() && self.flights.is_empty() && self.confirm.is_none() && (!self.task.engaged || self.task.finished.is_some() || self.task.resting);
+                if self.cfg.screen.hud_always && idle && self.session.is_some() {
+                    self.close_session(PRESSED_STOP);
+                    return;
+                }
                 self.talks.clear();
                 self.stop_task(PRESSED_STOP);
                 // the end of a sentence that was still on its way does not start anything again
@@ -2871,6 +3509,7 @@ impl Agent {
 
     fn on_tick(&mut self) {
         let now = Instant::now();
+        self.voice_busy.store(self.acting.is_some() || self.confirm.is_some() || !self.flights.is_empty(), Ordering::Relaxed);
         self.show(now);
         if let Some(d) = self.store.latest().map(|f| f.display).filter(|&d| d != self.display) {
             self.on_display(d);
@@ -2897,6 +3536,18 @@ impl Agent {
             } else if phrases::is_stop(&u) {
                 say!("■ 已停止");
                 return self.stop_task(SAID_STOP);
+            } else if self.acting.is_none()
+                && self.task.steps.is_empty()
+                && self.task.heard.trim() == u.trim()
+                && let Some(cmd) = crate::fast_cmd::match_command(&u)
+            {
+                return self.run_fast_cmd(cmd, "voice");
+            } else if self.acting.is_none()
+                && self.task.steps.is_empty()
+                && self.task.heard.trim() == u.trim()
+                && let Some(hit) = self.shortcuts.match_utterance(&u)
+            {
+                return self.run_shortcut(hit, "voice");
             } else if phrases::is_finished(&u) && self.acting.is_none() {
                 if !self.teaching() {
                     return self.stop_task("用户结束");
@@ -2980,14 +3631,15 @@ impl Agent {
         if !self.whole() && looks < SILENCE_LOOKS && quiet >= Duration::from_millis(self.cfg.live.pause_ms) + SECOND_LOOK * looks as u32 {
             self.task.silence_looks += 1;
             let len = self.task.heard.len();
-            let thinking = self.flights.values().any(|f| f.think && !f.used && f.known.heard == len);
-            let idle = self.acting.is_none() && self.confirm.is_none() && self.task.finished.is_none() && !thinking;
+            let already = self.flights.values().any(|f| !f.quick && !f.used && f.known.heard == len);
+            let idle = self.acting.is_none() && self.confirm.is_none() && self.task.finished.is_none() && !already;
             if idle && self.task.addressed >= self.cfg.live.gate && self.task.trouble <= 4 {
                 self.task.engaged = true;
                 self.ask("silence");
             }
         }
         self.ask_meanwhile();
+        self.ask_plainly();
         // the window in front changed while the model is still thinking about the old picture: ask again with a new one
         let front = self.foreground();
         if self.acting.is_none() && self.flights.values().any(|f| !f.quick && !f.got && f.basis.foreground != front) {
@@ -3029,7 +3681,130 @@ impl Agent {
                 self.close_session("长时间无活动");
             }
         }
+        self.sync_tray();
         self.show_bar();
+    }
+
+    fn chime(&self, c: crate::sound::Chime) {
+        if self.sound_effects.load(Ordering::Relaxed) {
+            crate::sound::play(c);
+        }
+    }
+
+    fn push_step_card(&mut self, item: String) {
+        if item.is_empty() {
+            return;
+        }
+        self.recent_steps.push_back(item);
+        while self.recent_steps.len() > 3 {
+            self.recent_steps.pop_front();
+        }
+    }
+
+    /// True if `text` currently matches a standalone zero-ms local system command or shortcut.
+    fn matches_local_instant(&mut self, text: &str) -> bool {
+        crate::fast_cmd::match_command(text).is_some() || self.shortcuts.match_utterance(text).is_some()
+    }
+
+    /// Execute a standalone zero-ms local system command without calling DeepSeek.
+    fn run_fast_cmd(&mut self, cmd: crate::fast_cmd::FastCmd, via: &'static str) {
+        self.drop_flights(|_| true);
+        let label = cmd.label();
+        let executed = !self.practice;
+        self.chime(crate::sound::Chime::Fast);
+        if executed {
+            crate::fast_cmd::execute(cmd);
+            let msg = format!("⚡ {label}");
+            self.push_step_card(msg.clone());
+            self.voice_feedback = Some((Instant::now(), msg));
+            say!("⚡ 本地直通：{label}");
+        } else {
+            let msg = format!("⚡ 仅记录：{label}");
+            self.push_step_card(msg.clone());
+            self.voice_feedback = Some((Instant::now(), msg));
+            say!("⚡ 本地直通（仅记录）：{label}");
+        }
+        self.log.ev("fast_cmd", json!({"cmd": cmd.name(), "via": via, "execute": executed}));
+        let id = self.next_id();
+        self.task = Task::new(id, matches!(self.hearing, Hearing::Held(_)));
+        self.last_voice = Instant::now();
+    }
+
+    /// Launch a standalone zero-ms local app/URL shortcut or multi-step scene macro from `shortcuts.toml`.
+    fn run_shortcut(&mut self, hit: crate::shortcuts::Hit, via: &'static str) {
+        self.drop_flights(|_| true);
+        let executed = !self.practice;
+        let summary = hit.summary();
+        self.chime(crate::sound::Chime::Fast);
+        let ok = if executed {
+            if let Some(want_mute) = hit.mute_change() && self.muted.load(Ordering::Relaxed) != want_mute {
+                self.on_guard(GuardEv::Mute);
+            }
+            let ok = crate::shortcuts::execute(&hit);
+            if ok {
+                let msg = format!("⚡ {summary}");
+                self.push_step_card(msg.clone());
+                self.voice_feedback = Some((Instant::now(), msg));
+                say!("⚡ 本地直通：{summary}");
+            } else {
+                let msg = format!("打开失败：{}", hit.display_name);
+                self.push_step_card(msg.clone());
+                self.voice_feedback = Some((Instant::now(), msg));
+                say!("⚠ 快捷启动失败：{}", hit.display_name);
+            }
+            ok
+        } else {
+            let msg = format!("⚡ 仅记录：{summary}");
+            self.push_step_card(msg.clone());
+            self.voice_feedback = Some((Instant::now(), msg));
+            say!("⚡ 本地直通（仅记录）：{summary}");
+            true
+        };
+        self.log.ev("fast_shortcut", json!({"name": hit.display_name, "steps": hit.steps.len(), "via": via, "execute": executed, "ok": ok}));
+        let id = self.next_id();
+        self.task = Task::new(id, matches!(self.hearing, Hearing::Held(_)));
+        self.last_voice = Instant::now();
+    }
+
+    /// Handle a text command submitted from the silent floating input bar (bypasses mute & wake words).
+    fn on_silent_input(&mut self, raw: String) {
+        let text = raw.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        crate::sound::stop_speaking();
+        self.last_heard_card = clip(&text, 36);
+        self.voice_feedback = None;
+        self.log.ev("silent_input", json!({"text": self.log.private(&text)}));
+        say!("⌨ {text}");
+        if self.confirm.is_some() {
+            if phrases::is_confirm(&text) {
+                return self.answer(true, CONFIRMED);
+            }
+            if phrases::is_refusal(&text) {
+                self.answer(false, "the user refused");
+                self.task.finished = Some(Instant::now());
+                return;
+            }
+        } else if phrases::is_stop(&text) {
+            say!("■ 已停止");
+            return self.stop_task(SAID_STOP);
+        } else if self.acting.is_none() && self.task.steps.is_empty() && let Some(cmd) = crate::fast_cmd::match_command(&text) {
+            return self.run_fast_cmd(cmd, "typed");
+        } else if self.acting.is_none() && self.task.steps.is_empty() && let Some(hit) = self.shortcuts.match_utterance(&text) {
+            return self.run_shortcut(hit, "typed");
+        }
+        if self.session.is_none() {
+            self.open_session();
+            if self.session.is_none() {
+                return;
+            }
+        }
+        self.deaf_until = Instant::now();
+        self.stopped = false;
+        self.paused = None;
+        self.on_heard(&text, 0);
+        self.on_decision(1.0, 1.0);
     }
 }
 

@@ -28,16 +28,16 @@ fn rgba(c: Rgb, a: f32) -> D2D1_COLOR_F {
 }
 
 /// A 32-bit top-down picture with a device context, which Direct2D draws into and the window shows.
-struct Dib {
-    dc: HDC,
+pub(crate) struct Dib {
+    pub(crate) dc: HDC,
     bitmap: HBITMAP,
-    bits: *mut u8,
-    w: i32,
-    h: i32,
+    pub(crate) bits: *mut u8,
+    pub(crate) w: i32,
+    pub(crate) h: i32,
 }
 
 impl Dib {
-    fn new(w: i32, h: i32) -> Result<Self> {
+    pub(crate) fn new(w: i32, h: i32) -> Result<Self> {
         let head = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() };
         unsafe {
             let dc = CreateCompatibleDC(None);
@@ -70,12 +70,12 @@ impl Drop for Dib {
 
 /// Direct2D and DirectWrite, drawing into a picture.
 pub struct D2 {
-    factory: ID2D1Factory,
-    dw: IDWriteFactory,
-    target: ID2D1DCRenderTarget,
+    pub(crate) factory: ID2D1Factory,
+    pub(crate) dw: IDWriteFactory,
+    pub(crate) target: ID2D1DCRenderTarget,
     stroke: ID2D1StrokeStyle,
     formats: RefCell<HashMap<u32, IDWriteTextFormat>>,
-    dib: Option<Dib>,
+    pub(crate) dib: Option<Dib>,
 }
 
 impl D2 {
@@ -119,7 +119,7 @@ impl D2 {
         Ok(f)
     }
 
-    fn layout(&self, text: &str, font: f32, max_w: f32) -> Result<IDWriteTextLayout> {
+    pub(crate) fn layout(&self, text: &str, font: f32, max_w: f32) -> Result<IDWriteTextLayout> {
         let wide: Vec<u16> = text.encode_utf16().collect();
         Ok(unsafe { self.dw.CreateTextLayout(&wide, &self.format(font)?, max_w.max(1.0), 1e5)? })
     }
@@ -230,13 +230,13 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
 }
 
 /// A layered window, as large as what it shows.
-struct Sheet {
-    hwnd: HWND,
-    shown: bool,
+pub(crate) struct Sheet {
+    pub(crate) hwnd: HWND,
+    pub(crate) shown: bool,
 }
 
 impl Sheet {
-    fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         unsafe {
             let module = GetModuleHandleW(None)?;
             let class = w!("sayhand ink");
@@ -248,10 +248,25 @@ impl Sheet {
         }
     }
 
-    fn hide(&mut self) {
+    pub(crate) fn hide(&mut self) {
         if std::mem::take(&mut self.shown) {
             let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
         }
+    }
+
+    pub(crate) fn present_with_alpha(&mut self, dc: HDC, x: i32, y: i32, w: i32, h: i32, alpha: u8) -> Result<()> {
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
+        let at = POINT { x, y };
+        unsafe {
+            UpdateLayeredWindow(self.hwnd, None, Some(&at), Some(&SIZE { cx: w, cy: h }), Some(dc), Some(&POINT::default()), COLORREF(0), Some(&blend), ULW_ALPHA)?;
+            if !self.shown {
+                let pointer = FindWindowW(w!("sayhand pointer"), None).ok().filter(|h| !h.is_invalid());
+                let after = pointer.unwrap_or(HWND_TOPMOST);
+                let _ = SetWindowPos(self.hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                self.shown = true;
+            }
+        }
+        Ok(())
     }
 
     fn show(&mut self, d2: &mut D2, draws: &[Draw], area: Option<Rf>) -> Result<()> {
@@ -295,7 +310,7 @@ impl Canvas {
     pub fn new() -> Result<Self> {
         let (marks, button) = (Sheet::new()?, Sheet::new()?);
         // if this is refused, the model sees a small cross now and then
-        let _ = unsafe { SetWindowDisplayAffinity(button.hwnd, WDA_EXCLUDEFROMCAPTURE) };
+        let _ = crate::overlay::apply_capture_affinity(button.hwnd);
         Ok(Self { d2: D2::new()?, marks, button })
     }
 }
@@ -324,6 +339,7 @@ impl Painter for Canvas {
 }
 
 /// How the bar looks with its top left corner at 0, 0: the pieces, its size, and which part of it is the stop button.
+#[allow(dead_code)]
 fn pill(bar: &Bar, m: &impl Measure) -> (Vec<Draw>, P, Option<Rf>) {
     const STOP: &str = "停止";
     let k = bar.scale;
@@ -352,15 +368,17 @@ fn pill(bar: &Bar, m: &impl Measure) -> (Vec<Draw>, P, Option<Rf>) {
 }
 
 /// The window with the bar at the top of the screen. It is only for the user, so without being left out of captures there is none.
+#[allow(dead_code)]
 pub struct Pill {
     d2: D2,
     sheet: Sheet,
 }
 
+#[allow(dead_code)]
 impl Pill {
     pub fn new() -> Result<Self> {
         let sheet = Sheet::new()?;
-        unsafe { SetWindowDisplayAffinity(sheet.hwnd, WDA_EXCLUDEFROMCAPTURE)? };
+        crate::overlay::apply_capture_affinity(sheet.hwnd)?;
         Ok(Self { d2: D2::new()?, sheet })
     }
 
@@ -453,7 +471,7 @@ mod tests {
     }
 
     fn bar(text: &str, stop: bool, scale: f32) -> Bar {
-        Bar { text: text.into(), stop, screen: [0, 0, 1920, 1080], scale }
+        Bar { idle: false, hud: Default::default(), skin: Default::default(), card: Default::default(), text: text.into(), stop, screen: [0, 0, 1920, 1080], scale, mood: Default::default() }
     }
 
     #[test]

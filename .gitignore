@@ -7,6 +7,14 @@
 
 # working files of a local installation
 /settings.toml
+/*.hud.json
+/voiceprint.dat*
+/voice-settings.json*
+/shortcuts.toml
+/memory.md
+/hotwords.txt
+/models/
+/sherpa/
 /prompts/
 /logs/
 /backup-*/
