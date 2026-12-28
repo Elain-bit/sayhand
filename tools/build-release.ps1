@@ -6,6 +6,7 @@
 param(
     [string]$Version,
     [string]$OutDir,
+    [string]$Repo,
     [switch]$Publish,
     [string]$Notes = "SayHand Aurora 版本更新：支持设置界面一键自动更新。"
 )
@@ -67,10 +68,18 @@ try {
     Write-Host "SHA-256 : $hash" -ForegroundColor Green
 
     if ($Publish) {
-        Write-Host "=== 4/4 Publishing GitHub Release $tag ===" -ForegroundColor Cyan
-        gh release create $tag $zipPath $shaPath --title "SayHand $tag" --notes $Notes
+        if (-not $Repo) {
+            $originUrl = (git remote get-url origin 2>$null)
+            if ($originUrl -match 'github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?$') {
+                $Repo = $Matches[1]
+            } else {
+                $Repo = 'Elain-bit/sayhand'
+            }
+        }
+        Write-Host "=== 4/4 Publishing GitHub Release $tag to $Repo ===" -ForegroundColor Cyan
+        gh release create $tag $zipPath $shaPath --repo $Repo --title "SayHand $tag" --notes $Notes
         if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
-        Write-Host "Published $tag to GitHub Releases!" -ForegroundColor Green
+        Write-Host "Published $tag to https://github.com/$Repo/releases/tag/$tag" -ForegroundColor Green
     }
 } finally {
     Pop-Location
