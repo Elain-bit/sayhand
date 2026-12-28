@@ -1,6 +1,19 @@
-# sayhand
+# sayhand（二次开发定制版）
 
 [English](README.md)
+
+> [!IMPORTANT]
+> **致谢与原项目声明**
+> 本项目基于开源项目 **[Lenfaa/sayhand](https://github.com/Lenfaa/sayhand)**（原作者：**[@Lenfaa](https://github.com/Lenfaa)**，MIT License）进行二次开发。
+> 衷心感谢并致敬原作者 **Lenfaa** 打造了如此优雅、轻量、低延迟且工程设计极佳的原生 Rust 桌面语音助手底座！本项目完整保留原项目 [LICENSE](LICENSE) 与版权声明；若希望体验原版官方实现或跟进官方最新特性，请直接访问原项目仓库 [https://github.com/Lenfaa/sayhand](https://github.com/Lenfaa/sayhand)。
+
+### 本仓库在原项目基础上的二次开发内容
+- **本地纯 CPU / 0 显存流式语音链路**：集成 Sherpa-ONNX 160ms 中英流式 Zipformer + Silero VAD + GTCRN 本地降噪 + **3D-Speaker 个人声纹核对** + SentencePiece 热词表（不占显存、不影响打游戏与本地 AI 视频生成，支持免唤醒常开与宿舍/多人抗杂音）。
+- **无终端托盘形态 & 原创「灵动星芒 Aurora」悬浮交互**：无黑框托盘应用 `sayhand-app.exe`、待机常驻与单击唤醒、悬停状态卡片、确认时悬浮条直接可点「确认 / 取消」、右键静音打字框，以及兼容 NVIDIA App / ShadowPlay 桌面录制的 `allow_recording` 选项。
+- **DeepSeek 极速精瞄与防漂移**：接入小目标 2× 局部放大三路精瞄（`second_look`）、20 秒本地内存屏幕回放（`replay` / `watch`）、任务结束自动压缩历史截图防拖慢、任务中随时自然插话改道。
+- **Windows 原生提速与隐私增强**：敏感窗口本地自动涂黑隐私遮罩、前台 UIA 控件坐标辅助、中文剪贴板无缝粘贴、微信 4.x 优先切回已登录窗口（防多开登录框）、0ms 本地快捷启动与多步场景宏、个人长期记忆 `memory.md`、轻柔提示音与 0 显存本地 SAPI TTS 播报。
+
+---
 
 用语音控制 Windows 桌面。你说要做什么，视觉模型看屏幕截图，操作鼠标键盘，或者直接在屏幕上画标注。用 Rust 编写，单个可执行文件，不装浏览器插件，也不用无障碍接口：模型只看截图，返回坐标。
 

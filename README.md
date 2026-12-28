@@ -1,6 +1,19 @@
-# sayhand
+# sayhand (Custom Fork)
 
 [中文](README.zh-CN.md)
+
+> [!IMPORTANT]
+> **Attribution & Respect to the Original Author**
+> This project is a secondary development / custom fork built on top of **[Lenfaa/sayhand](https://github.com/Lenfaa/sayhand)** by **[@Lenfaa](https://github.com/Lenfaa)** (MIT License).
+> Deep respect and sincere gratitude to **Lenfaa** for designing and open-sourcing such an extraordinarily clean, fast, and thoughtfully crafted Rust desktop voice agent. The original [LICENSE](LICENSE) and copyright are preserved in full. Please visit and support the upstream project at [https://github.com/Lenfaa/sayhand](https://github.com/Lenfaa/sayhand).
+
+### Additions in This Custom Fork
+- **0-VRAM Local CPU Streaming Voice**: Sherpa-ONNX 160ms streaming Zipformer + Silero VAD + GTCRN denoiser + **3D-Speaker personal voiceprint verification** + SentencePiece hotwords (zero GPU/VRAM usage, safe alongside gaming and local AI video generation).
+- **Windowless Tray App & Aurora HUD**: `sayhand-app.exe` tray GUI, original Aurora emerald-spark floating HUD with persistent standby click-to-wake, hover status card, clickable Confirm/Cancel pill buttons, silent typing popup, and NVIDIA App / ShadowPlay recording compatibility (`allow_recording`).
+- **DeepSeek Speed, Precision & Replay**: `effort = "none"`, `second_look` 2× magnified 3-vote small-target aiming, 20-second local RAM screen replay (`replay` / `watch`), automatic context compaction on task end, and mid-task voice barge-in.
+- **Windows Native Accelerators & Privacy**: local privacy window auto-masking, UIA foreground control hints, seamless Chinese clipboard paste, direct app focus/restore (WeChat 4.x single-instance restore), 0ms local shortcuts & multi-step scene macros, personal `memory.md`, soft audio chimes, and 0-VRAM Windows SAPI TTS.
+
+---
 
 Voice control for the Windows desktop. You say what you want; a vision model looks at the screen and operates the mouse and keyboard, or draws annotations on the screen. Written in Rust, one executable, no browser extension and no accessibility API: the model sees screenshots and answers with coordinates.
 
