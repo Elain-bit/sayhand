@@ -129,3 +129,8 @@ dir = "logs"                       # run logs and costs.jsonl, relative to this 
 text = false                       # record speech and typed text in the log
 keep_days = 14                     # delete run logs older than this; 0: keep
 max_total_mb = 200                 # delete the oldest run logs beyond this total size; 0: no limit
+
+[update]
+repo = "Elain-bit/sayhand"         # GitHub owner/repo for built-in Settings updater
+mirror = ""                        # optional download mirror prefix, e.g. "https://ghfast.top/"
+token_env = ""                     # optional env var (e.g. "GITHUB_TOKEN") for private repos

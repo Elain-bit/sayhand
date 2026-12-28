@@ -228,6 +228,7 @@ impl Budget {
 section!(Screen { stop_button: bool = true, hud_always: bool = false, hud_skin: String = "wave".into(), allow_recording: bool = false, uia_hints: bool = false, privacy_mask: Vec<String> = vec![], fps: u32 = 30, jpeg_quality: u8 = 85, quiet_ms: u64 = 150, first_change_ms: u64 = 350, max_settle_ms: u64 = 1500 });
 section!(Session { ask_first: bool = true, shortcuts_file: String = String::new(), memory_file: String = String::new(), away_s: u64 = 1800, task_clear_s: u64 = 45, wait_screen_s: u64 = 600, check_steps: usize = 40 });
 section!(Log { dir: String = "logs".into(), text: bool = false, keep_days: u64 = 14, max_total_mb: u64 = 200 });
+section!(Update { repo: String = "Elain-bit/sayhand".into(), mirror: String = String::new(), token_env: String = String::new() });
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -249,6 +250,7 @@ pub struct Config {
     pub screen: Screen,
     pub session: Session,
     pub log: Log,
+    pub update: Update,
     /// The .env file that may hold keys.
     #[serde(skip)]
     pub env_file: std::path::PathBuf,
@@ -475,6 +477,14 @@ impl Config {
         }
         if self.model.max_parallel == 0 {
             return Err("[model] max_parallel 至少为 1".into());
+        }
+        let repo = self.update.repo.trim();
+        if !repo.is_empty() && repo.split('/').filter(|p| !p.trim().is_empty()).count() != 2 {
+            return Err(format!("[update] repo 应为 owner/repo 格式，当前为 \"{repo}\""));
+        }
+        let mirror = self.update.mirror.trim();
+        if !mirror.is_empty() && !(mirror.starts_with("https://") || mirror.starts_with("http://")) {
+            return Err(format!("[update] mirror 应以 https:// 或 http:// 开头，当前为 \"{mirror}\""));
         }
         let k = &self.hotkeys;
         for (name, combo) in [("toggle", &k.toggle), ("confirm", &k.confirm), ("talk", &k.talk)] {

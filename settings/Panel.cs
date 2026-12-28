@@ -57,6 +57,22 @@ public sealed class Notice {
     public bool speaking { get; set; }
     public int index { get; set; }
     public int db { get; set; }
+    public string version { get; set; }
+    public string updateRepo { get; set; }
+    public string current { get; set; }
+    public string latest { get; set; }
+    public bool hasUpdate { get; set; }
+    public bool noRelease { get; set; }
+    public string title { get; set; }
+    public string notes { get; set; }
+    public string publishedAt { get; set; }
+    public string assetName { get; set; }
+    public long assetSize { get; set; }
+    public string downloadUrl { get; set; }
+    public string sha256 { get; set; }
+    public string htmlUrl { get; set; }
+    public string repo { get; set; }
+    public int percent { get; set; }
 }
 
 internal sealed class SettingsPanel {
@@ -72,13 +88,15 @@ internal sealed class SettingsPanel {
     readonly DispatcherTimer deviceWatch = new DispatcherTimer { Interval=TimeSpan.FromSeconds(4) };
     string pending = "", details = "";
     int sample, peak = -80;
-    readonly string[] headings = { "麦克风与识别", "声纹与试音", "悬浮图标" };
+    Notice updateInfo;
+    readonly string[] headings = { "麦克风与识别", "声纹与试音", "悬浮图标", "软件更新" };
     readonly string[] intro = {
         "切换麦克风时，自动使用这支设备的灵敏度和降噪设置。",
         "请在安静的环境中按平时的音量读三句话。每支常用麦克风都可以单独录入。",
-        "调整图标的外观和空闲时的显示方式。执行任务或等待确认时会保持展开。"
+        "调整图标的外观和空闲时的显示方式。执行任务或等待确认时会保持展开。",
+        "直接在此检查并一键更新到最新版，无需打开 GitHub 手动下载替换。"
     };
-    readonly string[] pageNames = { "MicPage", "VoicePage", "HudPage" };
+    readonly string[] pageNames = { "MicPage", "VoicePage", "HudPage", "UpdatePage" };
     const string Normal = "语音设置在下次开始会话时生效。";
     static readonly Brush Teal = BrushFor("#08776D"), Muted = BrushFor("#627778"), Error = BrushFor("#A7463E");
     static readonly Brush Empty = BrushFor("#E1EBE9"), Fill = BrushFor("#17AE92"), Hot = BrushFor("#EB974A");
@@ -139,6 +157,7 @@ internal sealed class SettingsPanel {
         Radio("NavMic").Checked += delegate { ShowPage(0); };
         Radio("NavVoice").Checked += delegate { ShowPage(1); };
         Radio("NavHud").Checked += delegate { ShowPage(2); };
+        Radio("NavUpdate").Checked += delegate { ShowPage(3); };
         foreach (string name in new[]{"Quiet", "Office", "Noisy"}) {
             Radio(name).Checked += delegate {
                 if (updating || prefs == null) return;
@@ -195,6 +214,37 @@ internal sealed class SettingsPanel {
             }
             Send("save");
         };
+        Button("CheckUpdate").Click += delegate {
+            if (pending != "" || offline) return;
+            pending = "check_update";
+            Label("UpdateBadgeText").Text = "检查中…";
+            Label("UpdateBadgeText").Foreground = Muted;
+            Get<Border>("UpdateBadge").Background = BrushFor("#EEF3F3");
+            Status("正在连接 GitHub 检查最新版本…");
+            Enable();
+            Write(new { op = "check_update" });
+        };
+        Button("InstallUpdate").Click += delegate {
+            if (pending != "" || offline || updateInfo == null || String.IsNullOrEmpty(updateInfo.downloadUrl)) return;
+            string sizeHint = updateInfo.assetSize > 0 ? String.Format("（约 {0:0.1} MB）", updateInfo.assetSize / 1048576.0) : "";
+            if (MessageBox.Show(window,
+                    "确认下载并更新到 " + updateInfo.latest + sizeHint + "？\n\n更新完成后将自动重启 SayHand，您的 API Key、声纹、个人设置和本地模型均不会丢失。",
+                    "一键更新 SayHand", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.Yes) != MessageBoxResult.Yes)
+                return;
+            pending = "apply_update";
+            Visible("UpdateProgressBox", true);
+            Get<ProgressBar>("UpdateBar").Value = 2;
+            Label("UpdateProgressText").Text = "正在连接下载服务器…";
+            Status("正在下载更新包…");
+            Enable();
+            Write(new { op = "apply_update", downloadUrl = updateInfo.downloadUrl, sha256 = updateInfo.sha256 ?? "" });
+        };
+        Button("CancelUpdate").Click += delegate {
+            if (pending == "apply_update") {
+                Write(new { op = "cancel" });
+                Status("正在取消下载…");
+            }
+        };
         Button("Close").Click += delegate { window.Close(); };
         // A default endpoint can change while the panel is already open.
         // Only enumerate devices in the foreground. This never requests audio.
@@ -218,7 +268,8 @@ internal sealed class SettingsPanel {
 
     void WatchDevices() {
         if (refreshing || closed || offline || pending!="" || input==null || state==null ||
-            Combo("Devices").IsDropDownOpen || Combo("Skin").IsDropDownOpen || Radio("NavHud").IsChecked==true) return;
+            Combo("Devices").IsDropDownOpen || Combo("Skin").IsDropDownOpen ||
+            Radio("NavHud").IsChecked==true || Radio("NavUpdate").IsChecked==true) return;
         refreshing=true;
         Write(new {op="refresh"});
     }
@@ -269,6 +320,8 @@ internal sealed class SettingsPanel {
         SelectMic();
         if (last != null && mic != null && last != mic.name) Status("设备已切换，已载入对应的设置。");
         else Status(first ? Normal : "已刷新麦克风列表，保留当前设置。");
+        if (!String.IsNullOrEmpty(m.version)) Label("UpdateCurrent").Text = "当前版本 v" + m.version;
+        if (!String.IsNullOrEmpty(m.updateRepo)) Label("UpdateRepo").Text = "更新源：" + m.updateRepo + "（GitHub Releases）";
         ModeHint();
         Preview(false);
     }
@@ -375,18 +428,24 @@ internal sealed class SettingsPanel {
         Label("MeterText").Text = Label("TestLevel").Text = db<=-80 ? "— dB" : db + " dB";
     }
 
-    bool Capturing() { return pending == "meter" || pending == "sample" || pending == "test"; }
+    bool Capturing() { return pending == "meter" || pending == "sample" || pending == "test" || pending == "apply_update"; }
     void Enable() {
         bool ready = state != null && pending == "" && !offline;
         bool device = ready && mic != null;
         Get<StackPanel>("Tabs").IsEnabled = !Capturing();
         Button("Save").IsEnabled = ready;
-        Button("Close").IsEnabled = pending != "save" && pending != "clear";
+        Button("Close").IsEnabled = pending != "save" && pending != "clear" && pending != "apply_update";
         Button("Refresh").IsEnabled = ready;
         Button("ToVoice").IsEnabled = ready;
         Button("ResetMic").IsEnabled = device;
         Button("Clear").IsEnabled = ready;
         Button("Restart").IsEnabled = ready;
+        Button("CheckUpdate").IsEnabled = ready;
+        bool canInstall = ready && updateInfo != null && updateInfo.hasUpdate && !String.IsNullOrEmpty(updateInfo.downloadUrl);
+        Visible("InstallUpdate", updateInfo != null && updateInfo.hasUpdate && !String.IsNullOrEmpty(updateInfo.downloadUrl) && pending != "apply_update");
+        Button("InstallUpdate").IsEnabled = canInstall;
+        Visible("CancelUpdate", pending == "apply_update");
+        Button("CancelUpdate").IsEnabled = pending == "apply_update";
         Combo("Devices").IsEnabled = ready;
         Get<StackPanel>("HudPage").IsEnabled = ready;
         Slider("Sensitivity").IsEnabled = device;
@@ -448,6 +507,13 @@ internal sealed class SettingsPanel {
             if (m.speaking && pending=="test") Label("TestText").Text = "正在听，读完后稍停…";
             return;
         }
+        if (m.type == "update_progress") {
+            Visible("UpdateProgressBox", true);
+            Get<ProgressBar>("UpdateBar").Value = Math.Max(0, Math.Min(100, m.percent));
+            Label("UpdateProgressText").Text = m.message ?? "";
+            Status(m.message ?? "正在下载更新…");
+            return;
+        }
         if (m.type == "ready") {
             if (pending == "sample") Label("CaptureHint").Text = "现在请读上面这句话。";
             if (pending == "test") Label("TestText").Text = "现在请说一句指令。";
@@ -467,6 +533,50 @@ internal sealed class SettingsPanel {
                 Status(m.message, true);
                 if (previous=="test") Label("TestHint").Text = m.message;
                 if (previous=="sample") Label("CaptureHint").Text = "录入未完成，可重试本句或重新开始。";
+                if (previous=="check_update" || previous=="apply_update") {
+                    Visible("UpdateProgressBox", false);
+                    Label("UpdateBadgeText").Text = "检查失败";
+                    Label("UpdateBadgeText").Foreground = Error;
+                    Get<Border>("UpdateBadge").Background = BrushFor("#FBECEB");
+                    Label("UpdateSummary").Text = m.message;
+                }
+                break;
+            case "update_info":
+                updateInfo = m;
+                Visible("UpdateProgressBox", false);
+                Label("UpdateCurrent").Text = "当前版本 v" + (m.current ?? "");
+                if (!String.IsNullOrEmpty(m.repo)) Label("UpdateRepo").Text = "更新源：" + m.repo + "（GitHub Releases）";
+                Label("UpdateDate").Text = String.IsNullOrEmpty(m.publishedAt) ? "" : "发布于 " + m.publishedAt;
+                Label("UpdateNotes").Text = String.IsNullOrEmpty(m.notes) ? "暂无更新日志。" : m.notes;
+                if (m.noRelease) {
+                    Label("UpdateBadgeText").Text = "暂无发布";
+                    Label("UpdateBadgeText").Foreground = Muted;
+                    Get<Border>("UpdateBadge").Background = BrushFor("#EEF3F3");
+                    Label("UpdateSummary").Text = m.title ?? "仓库暂未发布 Release 版本。";
+                    Status("仓库暂未发布可下载的 Release。");
+                } else if (m.hasUpdate) {
+                    string sizeText = m.assetSize > 0 ? String.Format("（{0:0.1} MB）", m.assetSize / 1048576.0) : "";
+                    Label("UpdateBadgeText").Text = "发现新版本 " + m.latest;
+                    Label("UpdateBadgeText").Foreground = Teal;
+                    Get<Border>("UpdateBadge").Background = BrushFor("#DBF6EC");
+                    Label("UpdateSummary").Text = String.IsNullOrEmpty(m.downloadUrl)
+                        ? "检测到新版本 " + m.latest + "，但该 Release 暂未上传 Windows zip 安装包。"
+                        : "发现新版本 " + m.latest + sizeText + "，点击下方按钮即可一键自动下载并更新。";
+                    Status("发现新版本 " + m.latest + "。");
+                } else {
+                    Label("UpdateBadgeText").Text = "已是最新";
+                    Label("UpdateBadgeText").Foreground = Teal;
+                    Get<Border>("UpdateBadge").Background = BrushFor("#DBF6EC");
+                    Label("UpdateSummary").Text = "当前版本 v" + m.current + " 已是最新（远端最新：" + m.latest + "）。";
+                    Status("当前已是最新版本。");
+                }
+                break;
+            case "update_ready":
+                Get<ProgressBar>("UpdateBar").Value = 100;
+                Label("UpdateProgressText").Text = m.message ?? "正在重启并完成更新…";
+                Status(m.message ?? "正在重启并完成更新…");
+                dirty = false;
+                window.Close();
                 break;
             case "saved":
                 dirty = false;
@@ -478,6 +588,9 @@ internal sealed class SettingsPanel {
                     Meter(peak);
                     Status(peak < -53 ? "输入很弱。请检查设备选择、静音开关或麦克风位置。" :
                         peak >= -1 ? "峰值接近上限。请稍微远离麦克风。" : "峰值 " + peak + " dB。可在“声纹与试音”检查识别结果。");
+                } else if (previous=="apply_update") {
+                    Visible("UpdateProgressBox", false);
+                    Status("已取消更新下载。");
                 } else Status("已取消，麦克风已关闭。");
                 break;
             case "sampled":
@@ -607,6 +720,11 @@ internal sealed class SettingsPanel {
         Render(Path.Combine(dir,"tested.png"),866,676);
         Radio("NavHud").IsChecked=true;
         Render(Path.Combine(dir,"hud.png"),866,676);
+        Radio("NavUpdate").IsChecked=true;
+        Receive(new Notice{type="update_info",current="0.1.0",latest="v0.2.0",hasUpdate=true,title="v0.2.0",notes="- 新增一键更新\n- DeepSeek 极速精瞄",publishedAt="2026-12-28",assetName="sayhand-v0.2.0-windows-x64.zip",assetSize=26214400,downloadUrl="https://github.com/Elain-bit/sayhand/releases/download/v0.2.0/sayhand-v0.2.0-windows-x64.zip",repo="Elain-bit/sayhand"});
+        if (Label("UpdateBadgeText").Text!="发现新版本 v0.2.0" || !Button("InstallUpdate").IsEnabled) throw new Exception("update UI state");
+        Render(Path.Combine(dir,"update.png"),866,676);
+        Radio("NavHud").IsChecked=true;
         Get<CheckBox>("Edge").IsChecked=true;
         Slider("Opacity").Value=72;
         Render(Path.Combine(dir,"edge.png"),756,600);

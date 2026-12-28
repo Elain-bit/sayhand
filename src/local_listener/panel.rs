@@ -31,7 +31,8 @@ fn state(cfg: &Config, prefs: &Preferences) -> Result<Value> {
     Ok(json!({"type":"state", "mics":mics, "prefs":prefs, "tomlMic":cfg.audio.microphone,
         "skin":cfg.screen.hud_skin, "registered":registered, "corrupt":profile.is_err(),
         "prompts":setup::PROMPTS, "wake":lv.wake_words.first().map(String::as_str).unwrap_or(intent::WAKE),
-        "denoising":Path::new(&lv.denoise_model).is_file(), "speaker": Path::new(&lv.speaker_model).is_file()}))
+        "denoising":Path::new(&lv.denoise_model).is_file(), "speaker": Path::new(&lv.speaker_model).is_file(),
+        "version": env!("CARGO_PKG_VERSION"), "updateRepo": cfg.update.repo}))
 }
 
 #[derive(Default)]
@@ -117,6 +118,38 @@ fn handle(cfg: &Config, enrollment: &mut Enrollment, request: Value, cancelled: 
     let profile_path = Path::new(&lv.speaker_profile);
     match op {
         "refresh" => return state(cfg, &Preferences::load(path)?),
+        "check_update" => {
+            let info = crate::updater::check_sync(&cfg.update, &cfg.env_file)?;
+            return Ok(json!({
+                "type": "update_info",
+                "current": info.current,
+                "latest": info.latest,
+                "hasUpdate": info.has_update,
+                "noRelease": info.no_release,
+                "title": info.title,
+                "notes": info.notes,
+                "publishedAt": info.published_at,
+                "assetName": info.asset_name,
+                "assetSize": info.asset_size,
+                "downloadUrl": info.download_url,
+                "sha256": info.sha256,
+                "htmlUrl": info.html_url,
+                "repo": info.repo,
+            }));
+        }
+        "apply_update" => {
+            let url = request["downloadUrl"].as_str().context("缺少更新包下载地址")?;
+            let sha = request["sha256"].as_str().unwrap_or("");
+            let app_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_path_buf))
+                .or_else(|| path.parent().map(Path::to_path_buf))
+                .context("无法确定程序目录")?;
+            crate::updater::download_and_install_sync(&cfg.update, &cfg.env_file, &app_dir, url, sha, &cancelled, |pct, msg| {
+                let _ = send(json!({"type": "update_progress", "percent": pct, "message": msg}));
+            })?;
+            return Ok(json!({"type": "update_ready", "message": "更新包已下载并校验完成，正在自动重启 SayHand 应用更新…"}));
+        }
         "clear" => {
             if request["confirm"] != true {
                 bail!("请先确认清除声纹");

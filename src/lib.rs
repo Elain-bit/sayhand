@@ -45,6 +45,7 @@ mod transcriber;
 pub mod tray;
 mod ui;
 mod uia;
+mod updater;
 mod vision;
 mod voice_prefs;
 mod wincrypt;
